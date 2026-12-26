@@ -1,97 +1,107 @@
 # Syntra – Meeting Intelligence Platform
 
-FastAPI backend POC integrating **Google OAuth 2.0**, **Google Calendar API v3**, and **Google Meet REST API v2** to retrieve scheduled meetings, completed conferences, actual participants, and structured attendance reports.
-
-## Features
-
-- **Google OAuth 2.0 with PKCE & CSRF state validation** using signed Starlette session cookies (`SessionMiddleware`).
-- **Automatic token persistence & refresh** via `token.json` with accurate scope verification.
-- **Google Calendar API integration** fetching primary calendar events with organizers, invited attendees, and Meet links.
-- **Google Meet REST API v2 integration** listing completed conference records, actual participants (`signedinUser`, `anonymousUser`, `phoneUser`), and individual join/leave sessions.
-- **Calendar-to-Meet matching** linking Meet conferences to Calendar event titles and scheduled timings using normalized meeting codes (with fallback search for reused or rescheduled links).
-- **Readable IST (`Asia/Kolkata`) formatting** alongside original ISO 8601 UTC timestamps, with attendance durations calculated strictly from actual participant sessions.
+Enterprise **Meeting Intelligence Platform** combining:
+- **FastAPI Backend** with Google OAuth 2.0 (PKCE + CSRF state), Google Calendar API v3, Google Meet REST API v2, and backend-enforced RBAC.
+- **MongoDB** for organizational metadata only (organizations, users, roles, teams, manager/employee assignments, and explicit meeting-to-team mappings). Meeting events and attendance stay live in Google APIs.
+- **Next.js Frontend** with an animated landing page, Google OAuth login & onboarding flow, three distinct role-specific dashboards (**Admin**, **Manager**, **Employee**), and session-level meeting detail reports.
 
 ## Project Structure
 
 ```text
 syntra-poc/
-├── main.py            # FastAPI app, OAuth flow, Calendar & Meet endpoints
-├── README.md          # Project documentation
-├── .gitignore         # Excludes secrets, tokens, and virtual environment
-├── .env               # Local secrets (git-ignored)
-├── credentials.json   # Google OAuth Web Client config (git-ignored)
-└── token.json         # Stored OAuth token (git-ignored)
+├── main.py                # FastAPI app, OAuth 2.0 + PKCE, Calendar v3, Meet REST v2
+├── db.py                  # MongoDB connection manager & indexes
+├── rbac.py                # Roles, permissions, isolated per-user Google token store & guards
+├── routes_enterprise.py   # Auth profile, org, user, team, RBAC dashboards & report APIs
+├── bootstrap_admin.py     # Secure one-time CLI bootstrap for org + initial Admin
+├── requirements.txt       # Python backend dependencies
+├── .env.example           # Example backend environment variables
+├── .gitignore             # Excludes secrets, tokens, venv, and build artifacts
+├── credentials.json       # Google OAuth Web Client config (git-ignored)
+├── .env                   # Local backend secrets (git-ignored)
+├── token.json             # Legacy local OAuth token (git-ignored)
+├── tokens/                # Per-user isolated Google OAuth tokens (git-ignored)
+└── frontend/              # Next.js 15 + React 19 + TypeScript + Tailwind + GSAP + Motion
+    └── src/app/
+        ├── page.tsx                 # Animated landing page
+        ├── login/page.tsx           # Google OAuth login page
+        ├── auth/callback/page.tsx   # OAuth callback & role-aware redirect
+        ├── onboarding/page.tsx      # Pending role assignment / DB status page
+        ├── dashboard/admin/         # Admin organization-wide workspace
+        ├── dashboard/manager/       # Manager assigned-team workspace
+        ├── dashboard/employee/      # Employee personal & team workspace
+        └── meetings/[id]/           # Detailed meeting & session attendance report
 ```
 
-## Tech Stack
+## Security Model
 
-- **Python** / **FastAPI** / **Uvicorn**
-- **Google Calendar API v3** (`google-api-python-client`)
-- **Google Meet REST API v2** (`google.auth.transport.requests.AuthorizedSession`)
-- **Google OAuth 2.0** (`google-auth-oauthlib`, `itsdangerous`)
-- **Environment config** (`python-dotenv`)
-
-## Prerequisites
-
-1. A Google Cloud project with:
-   - **Google Calendar API** enabled
-   - **Google Meet REST API** enabled
-2. An OAuth 2.0 **Web application** client credential downloaded as `credentials.json` in the project root, with the authorized redirect URI:
-   ```text
-   http://localhost:8000/auth/google/callback
-   ```
-3. If your OAuth consent screen is in **Testing** mode, add your Google account as a **Test user**.
+- **Authentication vs. Authorization:** Google OAuth verifies identity (`openid`, `email`, `profile`) and read-only API access (`calendar.readonly`, `meetings.space.readonly`). Roles (`admin`, `manager`, `employee`) are managed independently in MongoDB.
+- **No self-assigned roles or auto-Admin:** New Google users land on `/onboarding` (`pending_role_assignment`) until an Admin invites/assigns them.
+- **Backend-enforced RBAC:** All `/users`, `/organizations`, `/teams`, `/dashboard/*`, and `/meetings/*` endpoints enforce session identity, role permissions, organization isolation, and team access on the backend.
+- **Per-user Google tokens:** Tokens are stored separately under `tokens/` (git-ignored) and never exposed to the browser. An Admin only sees meetings from managers who have connected their own Google accounts.
+- **No dummy data:** Empty schedules, unconnected Google accounts, and unmatched conferences always display honest empty/status states.
 
 ## Setup & Running Locally
 
-1. **Create and activate a virtual environment** (PowerShell):
-   ```powershell
-   python -m venv venv
-   .\venv\Scripts\Activate.ps1
-   ```
+### 1. Google Cloud Console
 
-2. **Install dependencies**:
-   ```powershell
-   pip install fastapi uvicorn google-api-python-client google-auth-oauthlib google-auth python-dotenv itsdangerous requests
-   ```
+Enable both APIs in your Google Cloud project:
+- **Google Calendar API**
+- **Google Meet REST API**
 
-3. **Create `.env`** in the project root:
-   ```env
-   SESSION_SECRET=<your-strong-random-secret>
-   ```
-   Optional:
-   ```env
-   GOOGLE_REDIRECT_URI=http://localhost:8000/auth/google/callback
-   ```
+Download your OAuth 2.0 **Web application** credentials to `d:\SYNTRA\syntra-poc\credentials.json` with redirect URI:
+```text
+http://localhost:8000/auth/google/callback
+```
 
-4. **Place `credentials.json`** in the project root.
+### 2. Backend Environment & Dependencies
 
-5. **Run the server**:
-   ```powershell
-   uvicorn main:app --reload --port 8000
-   ```
+```powershell
+cd d:\SYNTRA\syntra-poc
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
 
-6. **Explore the API docs**:
-   Open `http://localhost:8000/docs`.
+Configure `.env` (see `.env.example`):
+```env
+SESSION_SECRET=<strong-random-secret>
+GOOGLE_REDIRECT_URI=http://localhost:8000/auth/google/callback
+FRONTEND_URL=http://localhost:3000
+MONGODB_URI=<your-mongodb-local-or-atlas-uri>
+MONGODB_DB_NAME=syntra
+```
 
-## OAuth Scopes
+### 3. Bootstrap Organization & First Admin (One-Time)
 
-- `https://www.googleapis.com/auth/calendar.readonly`
-- `https://www.googleapis.com/auth/meetings.space.readonly`
+```powershell
+.\venv\Scripts\python.exe bootstrap_admin.py --org "Your Company" --email "admin@company.com" --name "Admin Name"
+```
 
-## API Endpoints
+### 4. Start the FastAPI Backend
 
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| `GET` | `/` | Health check confirming the backend is operational |
-| `GET` | `/auth/google/login` | Starts Google OAuth 2.0 login flow (sets signed session cookie with state & PKCE verifier) |
-| `GET` | `/auth/google/callback` | Handles Google OAuth callback, validates state, exchanges code, and saves `token.json` |
-| `GET` | `/calendar/events` | Lists upcoming and recent primary Calendar events (`-7` to `+30` days) with attendees and Meet links |
-| `GET` | `/meet/conferences` | Lists completed Google Meet conference records with matched Calendar title, IST timing, and pagination (`page_size`, `page_token`) |
-| `GET` | `/meet/conferences/{conference_record_id}/participants` | Lists actual participants with user type, identifiers, first join / last leave times in IST, and pagination |
-| `GET` | `/meet/conferences/{conference_record_id}/report` | Returns a nested report combining Calendar metadata, invited attendees, IST timings, actual duration, and per-participant session-based attendance |
+```powershell
+uvicorn main:app --reload --port 8000
+```
 
-## Security Notes
+Swagger UI: `http://localhost:8000/docs`
 
-- Never commit `.env`, `credentials.json`, or `token.json` (all are excluded via `.gitignore`).
-- `OAUTHLIB_INSECURE_TRANSPORT=1` is enabled automatically **only** when the configured redirect URI uses `http://localhost` or `http://127.0.0.1`. Use HTTPS in production.
+### 5. Start the Next.js Frontend
+
+```powershell
+cd d:\SYNTRA\syntra-poc\frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:3000`.
+*(Optionally copy `frontend/.env.example` to `frontend/.env.local` if your backend runs on a different URL.)*
+
+## Key API Routes
+
+- **Core & OAuth:** `GET /`, `GET /auth/google/login`, `GET /auth/google/callback`, `GET /auth/me`, `POST /auth/logout`
+- **Google Integrations:** `GET /calendar/events`, `GET /meet/conferences`, `GET /meet/conferences/{id}/participants`, `GET /meet/conferences/{id}/participants/{pid}/sessions`, `GET /meet/conferences/{id}/report`
+- **Organization & RBAC:** `GET /organizations/me`, `POST /organizations`, `GET /users`, `GET /users/me`, `GET /users/me/permissions`, `GET /users/{id}`, `POST /users/invite`, `PATCH /users/{id}/role`
+- **Teams & Assignments:** `GET/POST /teams`, `GET /teams/{id}`, `POST/DELETE /teams/{id}/managers`, `POST/DELETE /teams/{id}/employees`, `POST/DELETE /teams/{id}/meetings`
+- **Dashboards & Reports:** `GET /dashboard/admin`, `GET /dashboard/manager`, `GET /dashboard/employee`, `GET /meetings/{id}/report`
+
+> **Production Note:** Legacy single-user `token.json` fallback remains only when `/calendar/events` or `/meet/*` is called without a session cookie for local Swagger compatibility. Remove or disable it in multi-user production deployments.

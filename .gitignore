@@ -2,5 +2,12 @@ venv/
 .env
 credentials.json
 token.json
+tokens/
 __pycache__/
 *.pyc
+frontend/node_modules/
+frontend/.next/
+frontend/.env.local
+frontend/out/
+frontend/*.tsbuildinfo
+.npm-cache/
