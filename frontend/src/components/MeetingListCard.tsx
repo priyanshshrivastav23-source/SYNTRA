@@ -2,7 +2,10 @@
 
 import Link from "next/link";
 import { CalendarDays, ExternalLink, FileText, Users, Video } from "lucide-react";
+import { useState } from "react";
 import type { MeetingItem } from "@/lib/types";
+import { useLiveTranscription } from "./LiveTranscriptionContext";
+import { MeetingConsentModal } from "./MeetingConsentModal";
 
 interface MeetingListCardProps {
   title: string;
@@ -21,8 +24,25 @@ export function MeetingListCard({
   showTeamBadge = false,
   onAssignTeam,
 }: MeetingListCardProps) {
+  const [consentMeeting, setConsentMeeting] = useState<MeetingItem | null>(null);
+  const { startMeetingTranscription } = useLiveTranscription();
+
   return (
     <div className="syntra-card p-5">
+      {consentMeeting && (
+        <MeetingConsentModal
+          meeting={consentMeeting}
+          onClose={() => setConsentMeeting(null)}
+          onJoinWithTranscription={(opts) =>
+            startMeetingTranscription(consentMeeting, opts)
+          }
+          onJoinWithoutTranscription={() => {
+            if (consentMeeting.meeting_link) {
+              window.open(consentMeeting.meeting_link, "_blank", "noopener,noreferrer");
+            }
+          }}
+        />
+      )}
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-[15px] font-semibold text-slate-900">{title}</h2>
         <span className="text-xs font-medium text-slate-400 tabular-nums">
@@ -122,14 +142,13 @@ export function MeetingListCard({
                   )}
 
                   {item.status === "upcoming" && item.meeting_link && (
-                    <a
-                      href={item.meeting_link}
-                      target="_blank"
-                      rel="noreferrer"
+                    <button
+                      type="button"
+                      onClick={() => setConsentMeeting(item)}
                       className="h-8 px-3 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
                     >
                       Join <ExternalLink className="w-3 h-3" />
-                    </a>
+                    </button>
                   )}
 
                   {item.status === "completed" && item.conference_record_id && (

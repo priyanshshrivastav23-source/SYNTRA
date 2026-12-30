@@ -13,6 +13,10 @@ from googleapiclient.errors import HttpError
 from pydantic import BaseModel, Field
 
 from db import ensure_indexes, get_db, is_db_configured
+from participant_activity_service import sync_meet_join_leave_events
+from participant_analytics_service import build_meeting_participant_analytics
+from participant_device_service import sync_participant_device_sessions
+from transcript_repository import list_saved_transcription_reports
 from rbac import (
     ROLE_PERMISSIONS,
     VALID_ROLES,
@@ -21,6 +25,7 @@ from rbac import (
     get_current_user,
     get_google_connection_status,
     get_session_identity,
+    hash_invitation_token,
     load_user_credentials,
     new_id,
     normalize_email,
@@ -42,6 +47,35 @@ router = APIRouter()
 
 CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
 MEET_SCOPE = "https://www.googleapis.com/auth/meetings.space.readonly"
+
+
+def _merge_saved_transcription_reports(
+    db: Any,
+    user: dict[str, Any],
+    completed: list[dict[str, Any]],
+    team_name_map: dict[str, str],
+    accessible_team_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    saved = list_saved_transcription_reports(
+        db,
+        user=user,
+        team_name_map=team_name_map,
+        accessible_team_ids=accessible_team_ids,
+    )
+    if not saved:
+        return completed
+    existing_keys = {
+        k
+        for item in completed
+        for k in (item.get("conference_record_id"), item.get("meeting_id"))
+        if k
+    }
+    merged = list(completed)
+    for rep in saved:
+        if rep["meeting_id"] not in existing_keys:
+            merged.insert(0, rep)
+            existing_keys.add(rep["meeting_id"])
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -920,7 +954,14 @@ def employee_dashboard(user: dict[str, Any] = Depends(require_roles("employee", 
 
     upcoming = meeting_data["upcoming_meetings"]
     tomorrow = meeting_data["tomorrow_meetings"]
-    completed = meeting_data["completed_meetings"]
+    assigned_team_ids = {t["team_id"] for t in teams}
+    completed = _merge_saved_transcription_reports(
+        db,
+        user,
+        meeting_data["completed_meetings"],
+        team_name_map,
+        accessible_team_ids=assigned_team_ids,
+    )
 
     return {
         "role": user["role"],
@@ -976,7 +1017,13 @@ def manager_dashboard(user: dict[str, Any] = Depends(require_roles("manager"))):
         ]
 
     upcoming = _filter_visible(meeting_data["upcoming_meetings"])
-    completed = _filter_visible(meeting_data["completed_meetings"])
+    completed = _merge_saved_transcription_reports(
+        db,
+        user,
+        _filter_visible(meeting_data["completed_meetings"]),
+        team_name_map,
+        accessible_team_ids=assigned_team_ids,
+    )
 
     return {
         "role": "manager",
@@ -1061,7 +1108,14 @@ def admin_dashboard(
         return filtered
 
     upcoming = _apply_filters(all_upcoming)
-    completed = _apply_filters(all_completed)
+    completed = _apply_filters(
+        _merge_saved_transcription_reports(
+            db,
+            user,
+            all_completed,
+            team_name_map,
+        )
+    )
     if status == "upcoming":
         completed = []
     elif status == "completed":
@@ -1103,7 +1157,11 @@ def admin_dashboard(
 def _is_invite_valid(inv: dict[str, Any] | None, email: str | None = None) -> tuple[bool, str]:
     if not inv:
         return False, "Invitation code not found."
-    if inv.get("status") != "active":
+    if inv.get("status") not in ("active", "pending"):
+        if inv.get("status") == "accepted":
+            return False, "This invitation code has already been used."
+        if inv.get("status") == "expired":
+            return False, "This invitation code has expired."
         return False, "Invitation code is no longer active."
     expires_at = inv.get("expires_at")
     if expires_at:
@@ -1117,8 +1175,21 @@ def _is_invite_valid(inv: dict[str, Any] | None, email: str | None = None) -> tu
         return False, "Invitation code has reached its usage limit."
     inv_email = normalize_email(inv.get("email"))
     if inv_email and email and inv_email != normalize_email(email):
-        return False, "This invitation code is restricted to a different email address."
+        return (
+            False,
+            f"Account mismatch: this invitation code was sent to {inv_email}, "
+            f"but you are signed in as {normalize_email(email)}. Please switch Google accounts.",
+        )
     return True, "valid"
+
+
+def _find_invitation_by_code(db: Any, raw_code: str) -> dict[str, Any] | None:
+    norm_code = raw_code.strip().upper()
+    code_hash = hash_invitation_token(norm_code)
+    return (
+        db.invitations.find_one({"code_hash": code_hash})
+        or db.invitations.find_one({"code": norm_code})
+    )
 
 
 def _request_belongs_to_org(
@@ -1176,12 +1247,19 @@ def list_public_organizations():
 @router.get("/invitations/validate")
 def validate_invitation(code: str = Query(min_length=4, max_length=64), request: Request = None):
     db = get_db()
-    norm_code = code.strip().upper()
-    inv = db.invitations.find_one({"code": norm_code})
+    inv = _find_invitation_by_code(db, code)
     session_email = normalize_email(request.session.get("google_email")) if request is not None else ""
     ok, reason = _is_invite_valid(inv, session_email or None)
     if not ok:
-        return {"valid": False, "reason": reason}
+        if inv and inv.get("status") in ("active", "pending") and "expired" in reason.lower():
+            db.invitations.update_one({"invitation_id": inv["invitation_id"]}, {"$set": {"status": "expired"}})
+        return {
+            "valid": False,
+            "reason": reason,
+            "account_mismatch": "mismatch" in reason.lower(),
+            "invited_email": normalize_email(inv.get("email")) if inv and inv.get("email") else None,
+            "signed_in_email": session_email or None,
+        }
 
     org = db.organizations.find_one({"organization_id": inv["organization_id"]})
     team = db.teams.find_one({"team_id": inv["team_id"]}) if inv.get("team_id") else None
@@ -1189,8 +1267,10 @@ def validate_invitation(code: str = Query(min_length=4, max_length=64), request:
         "valid": True,
         "role": inv["role"],
         "organization_name": org["organization_name"] if org else None,
-        "team_name": team["team_name"] if team else None,
+        "team_name": team["team_name"] if team else inv.get("team_name"),
+        "manager_name": inv.get("manager_name"),
         "email_restricted": bool(inv.get("email")),
+        "account_mismatch": False,
     }
 
 
@@ -1217,12 +1297,6 @@ def onboarding_register(body: OnboardingRegisterRequest, request: Request):
             detail="Work email must match your verified Google account email.",
         )
 
-    if db.users.find_one({"google_email": work_email}):
-        raise HTTPException(
-            status_code=409,
-            detail="This email is already registered in Syntra. Please sign in with Google.",
-        )
-
     invite_code = (body.invite_code or "").strip().upper()
     if invite_code:
         # Invitation redemption requires verified Google identity so nobody can claim another email's invite.
@@ -1231,39 +1305,51 @@ def onboarding_register(body: OnboardingRegisterRequest, request: Request):
                 status_code=401,
                 detail="Please sign in with Google first to redeem an invitation code.",
             )
-        inv = db.invitations.find_one({"code": invite_code})
+        inv = _find_invitation_by_code(db, invite_code)
         ok, reason = _is_invite_valid(inv, session_email)
         if not ok:
-            raise HTTPException(status_code=400, detail=reason)
+            status_code = 403 if "mismatch" in reason.lower() else 400
+            raise HTTPException(status_code=status_code, detail=reason)
 
         assigned_role = inv["role"]
         if assigned_role not in ("manager", "employee"):
             raise HTTPException(status_code=400, detail="Invalid invitation role.")
 
-        user_doc = {
-            "user_id": new_id("usr"),
-            "google_email": session_email,
-            "name": body.full_name.strip() or request.session.get("google_name") or session_email.split("@")[0],
-            "picture": request.session.get("google_picture"),
-            "google_sub": request.session.get("google_sub"),
-            "organization_id": inv["organization_id"],
-            "role": assigned_role,
-            "team_ids": [],
-            "status": "active",
-            "created_at": utc_now_iso(),
-        }
-        db.users.insert_one(user_doc)
+        existing_user = db.users.find_one({"google_email": session_email})
+        if existing_user:
+            if existing_user["organization_id"] != inv["organization_id"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Your account already belongs to a different Syntra organization.",
+                )
+            user_doc = existing_user
+        else:
+            user_doc = {
+                "user_id": new_id("usr"),
+                "google_email": session_email,
+                "name": body.full_name.strip() or request.session.get("google_name") or session_email.split("@")[0],
+                "picture": request.session.get("google_picture"),
+                "google_sub": request.session.get("google_sub"),
+                "organization_id": inv["organization_id"],
+                "role": assigned_role,
+                "team_ids": [],
+                "status": "active",
+                "created_at": utc_now_iso(),
+            }
+            db.users.insert_one(user_doc)
 
         if inv.get("team_id"):
             team = db.teams.find_one({"team_id": inv["team_id"], "organization_id": inv["organization_id"]})
             if team:
-                field = "manager_ids" if assigned_role == "manager" else "employee_ids"
+                field = "manager_ids" if user_doc["role"] == "manager" else "employee_ids"
                 assign_user_to_team(db, team, user_doc, field)
 
         new_used = inv.get("used_count", 0) + 1
         inv_updates: dict[str, Any] = {"used_count": new_used}
         if new_used >= inv.get("max_uses", 1):
             inv_updates["status"] = "accepted"
+            inv_updates["accepted_at"] = utc_now_iso()
+            inv_updates["accepted_by"] = user_doc["user_id"]
         db.invitations.update_one({"invitation_id": inv["invitation_id"]}, {"$set": inv_updates})
 
         created = db.users.find_one({"user_id": user_doc["user_id"]})
@@ -1273,10 +1359,15 @@ def onboarding_register(body: OnboardingRegisterRequest, request: Request):
             "joined_via_invitation": True,
             "user": serialize_user(created, include_connection=True),
             "organization": serialize_org(org_doc) if org_doc else None,
-            "message": f"Welcome! You joined as {assigned_role}.",
+            "message": f"Welcome! You joined as {created['role']}.",
         }
 
     # No invitation code -> create a pending access request (never grants privileges directly).
+    if db.users.find_one({"google_email": work_email}):
+        raise HTTPException(
+            status_code=409,
+            detail="This email is already registered in Syntra. Please sign in with Google.",
+        )
     existing_pending = db.access_requests.find_one({"work_email": work_email, "status": "pending"})
     if existing_pending:
         raise HTTPException(
@@ -1542,6 +1633,16 @@ def get_authorized_meeting_report(
     db = get_db()
     record_id = conference_record_id.strip()
 
+    # If the caller passed a Syntra meeting_id (Calendar event ID) rather than a Google Meet
+    # conference_record_id, resolve its linked conference_record_id from transcription_sessions.
+    linked_session = db.transcription_sessions.find_one(
+        {"organization_id": user["organization_id"], "meeting_id": record_id},
+        {"_id": 0},
+        sort=[("started_at", -1)],
+    )
+    if linked_session and linked_session.get("conference_record_id"):
+        record_id = linked_session["conference_record_id"]
+
     # Check if this conference is explicitly assigned to a team.
     assignment = db.meeting_assignments.find_one({
         "organization_id": user["organization_id"],
@@ -1627,9 +1728,11 @@ def get_authorized_meeting_report(
             if known_durations:
                 total_seconds = sum(known_durations)
 
+        is_current = participant_matches_user(participant, user)
         actual_participants.append({
             **participant,
-            "is_current_user": participant_matches_user(participant, user),
+            "is_current_user": is_current,
+            "matched_user_id": user["user_id"] if is_current else None,
             "total_attendance_duration": {
                 "duration_seconds": total_seconds,
                 "duration_formatted": app_main._format_duration(total_seconds),
@@ -1637,6 +1740,28 @@ def get_authorized_meeting_report(
             "total_sessions": len(sessions_out),
             "sessions": sessions_out,
         })
+
+    ensure_indexes(db)
+    sync_participant_device_sessions(
+        db,
+        meeting_id=record_id,
+        organization_id=user["organization_id"],
+        participants=actual_participants,
+    )
+    sync_meet_join_leave_events(
+        db,
+        meeting_id=record_id,
+        organization_id=user["organization_id"],
+        participants=actual_participants,
+    )
+    participant_analytics = build_meeting_participant_analytics(
+        db,
+        meeting_id=record_id,
+        organization_id=user["organization_id"],
+        participants=actual_participants,
+        meeting_start=actual_start,
+        meeting_end=actual_end,
+    )
 
     scheduled_start = matched_event.get("start") if matched_event else None
     invited_attendees = [
@@ -1677,4 +1802,5 @@ def get_authorized_meeting_report(
             "total_participants": len(actual_participants),
         },
         "participants": actual_participants,
+        "participant_analytics": participant_analytics,
     }

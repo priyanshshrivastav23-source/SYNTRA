@@ -26,6 +26,7 @@ function JoinOrganizationInner() {
   const [invitePreview, setInvitePreview] = useState<{
     valid: boolean;
     message: string;
+    accountMismatch?: boolean;
   } | null>(null);
 
   // Request tab
@@ -86,6 +87,7 @@ function JoinOrganizationInner() {
         setInvitePreview({
           valid: false,
           message: res.reason || "Invalid invitation code.",
+          accountMismatch: Boolean(res.account_mismatch),
         });
       }
     } catch (err) {
@@ -272,13 +274,34 @@ function JoinOrganizationInner() {
                       </button>
                     </div>
                     {invitePreview && (
-                      <p
-                        className={`mt-1.5 text-xs ${
-                          invitePreview.valid ? "text-emerald-700" : "text-red-600"
-                        }`}
-                      >
-                        {invitePreview.message}
-                      </p>
+                      <div className="mt-1.5 space-y-2">
+                        <p
+                          className={`text-xs ${
+                            invitePreview.valid ? "text-emerald-700" : "text-red-600"
+                          }`}
+                        >
+                          {invitePreview.message}
+                        </p>
+                        {invitePreview.accountMismatch && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await api.logout();
+                              } catch {
+                                // ignore
+                              }
+                              window.location.href = getGoogleLoginUrl("invite", {
+                                selectAccount: true,
+                                returnTo: "/join?tab=invite",
+                              });
+                            }}
+                            className="h-8 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
+                          >
+                            Switch Google Account
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
 

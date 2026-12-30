@@ -39,6 +39,7 @@ if not SESSION_SECRET:
 
 CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
 MEET_SCOPE = "https://www.googleapis.com/auth/meetings.space.readonly"
+GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 OPENID_SCOPE = "openid"
 EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
 PROFILE_SCOPE = "https://www.googleapis.com/auth/userinfo.profile"
@@ -50,6 +51,8 @@ SCOPES = [
     CALENDAR_SCOPE,
     MEET_SCOPE,
 ]
+
+ADMIN_GMAIL_SCOPES = [*SCOPES, GMAIL_SEND_SCOPE]
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").strip().rstrip("/")
 USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
@@ -116,6 +119,25 @@ def _clear_oauth_session(request: Request) -> None:
     request.session.pop("code_verifier", None)
     request.session.pop("redirect_frontend", None)
     request.session.pop("entry_context", None)
+    request.session.pop("return_to", None)
+    request.session.pop("include_gmail", None)
+
+
+def _clear_identity_session(request: Request) -> None:
+    request.session.pop("google_email", None)
+    request.session.pop("google_name", None)
+    request.session.pop("google_picture", None)
+    request.session.pop("google_sub", None)
+
+
+def _safe_return_to(raw_path: str | None) -> str | None:
+    if not raw_path:
+        return None
+    candidate = raw_path.strip()
+    # Allow only same-origin relative frontend paths (prevents open redirects).
+    if candidate.startswith("/") and not candidate.startswith("//") and "\\" not in candidate:
+        return candidate
+    return None
 
 
 def _fetch_google_userinfo(credentials: Credentials) -> dict:
@@ -183,12 +205,16 @@ def _load_client_config() -> dict:
 
 
 # 1. Create OAuth flow
-def create_flow(state: str | None = None, code_verifier: str | None = None) -> Flow:
+def create_flow(
+    state: str | None = None,
+    code_verifier: str | None = None,
+    scopes: list[str] | None = None,
+) -> Flow:
     client_config = _load_client_config()
 
     flow = Flow.from_client_config(
         client_config,
-        scopes=SCOPES,
+        scopes=scopes or SCOPES,
         state=state,
         code_verifier=code_verifier,
         redirect_uri=REDIRECT_URI,
@@ -207,7 +233,16 @@ def health_db():
 # 2. Start Google login
 @app.get("/auth/admin/login")
 def admin_google_login():
-    return RedirectResponse("/auth/google/login?next=frontend&entry=admin", status_code=307)
+    return RedirectResponse("/auth/google/login?next=frontend&entry=admin&select_account=1", status_code=307)
+
+
+@app.get("/auth/gmail/connect")
+def connect_gmail_scope(return_to: str | None = Query(default="/dashboard/admin")):
+    safe = _safe_return_to(return_to) or "/dashboard/admin"
+    return RedirectResponse(
+        f"/auth/google/login?next=frontend&include_gmail=1&select_account=1&return_to={quote(safe, safe='')}",
+        status_code=307,
+    )
 
 
 @app.get("/auth/google/login")
@@ -215,6 +250,9 @@ def google_login(
     request: Request,
     next: str | None = Query(default=None),
     entry: str | None = Query(default=None),
+    select_account: int = Query(default=0),
+    include_gmail: int = Query(default=0),
+    return_to: str | None = Query(default=None),
 ):
     # Ensure session cookie is set on the exact same host as REDIRECT_URI
     # (prevents state-missing errors when visiting 127.0.0.1 vs localhost).
@@ -229,11 +267,19 @@ def google_login(
         )
         return RedirectResponse(canonical_login_url, status_code=307)
 
+    # Clear stale identity before a fresh account-selection or invite sign-in
+    # to prevent cross-account bleed and session fixation.
+    if select_account or entry == "invite" or next == "frontend":
+        _clear_identity_session(request)
+
+    requested_scopes = ADMIN_GMAIL_SCOPES if include_gmail else SCOPES
+    prompt_value = "select_account consent" if (select_account or entry == "invite" or next == "frontend") else "consent"
+
     try:
-        flow = create_flow()
+        flow = create_flow(scopes=requested_scopes)
         authorization_url, state = flow.authorization_url(
             access_type="offline",
-            prompt="consent",
+            prompt=prompt_value,
         )
     except HTTPException:
         raise
@@ -246,14 +292,21 @@ def google_login(
 
     request.session["oauth_state"] = state
     request.session["code_verifier"] = flow.code_verifier
+    request.session["include_gmail"] = bool(include_gmail)
     if next == "frontend":
         request.session["redirect_frontend"] = True
     else:
         request.session.pop("redirect_frontend", None)
-    if entry == "admin":
-        request.session["entry_context"] = "admin"
+    if entry:
+        request.session["entry_context"] = entry
     else:
         request.session.pop("entry_context", None)
+
+    safe_return = _safe_return_to(return_to)
+    if safe_return:
+        request.session["return_to"] = safe_return
+    else:
+        request.session.pop("return_to", None)
 
     return RedirectResponse(authorization_url)
 
@@ -298,9 +351,11 @@ def google_callback(request: Request):
         )
 
     code_verifier = request.session.get("code_verifier")
+    include_gmail = bool(request.session.get("include_gmail"))
+    callback_scopes = ADMIN_GMAIL_SCOPES if include_gmail else SCOPES
 
     try:
-        flow = create_flow(state=expected_state, code_verifier=code_verifier)
+        flow = create_flow(state=expected_state, code_verifier=code_verifier, scopes=callback_scopes)
         flow.fetch_token(authorization_response=str(request.url))
     except HTTPException:
         _clear_oauth_session(request)
@@ -345,6 +400,7 @@ def google_callback(request: Request):
     token_data = json.loads(credentials.to_json())
     redirect_to_frontend = bool(request.session.get("redirect_frontend"))
     entry_context = request.session.get("entry_context")
+    return_to = _safe_return_to(request.session.get("return_to"))
 
     # Preserve an existing refresh_token if Google omitted one on re-authorization.
     if not token_data.get("refresh_token") and TOKEN_FILE.exists():
@@ -379,6 +435,8 @@ def google_callback(request: Request):
     _clear_oauth_session(request)
 
     if redirect_to_frontend:
+        if return_to:
+            return RedirectResponse(f"{FRONTEND_URL}{return_to}", status_code=302)
         suffix = "?entry=admin" if entry_context == "admin" else ""
         return RedirectResponse(f"{FRONTEND_URL}/auth/callback{suffix}", status_code=302)
 
@@ -1247,5 +1305,11 @@ def get_meet_conference_report(conference_record_id: str, request: Request = Non
 
 
 from routes_enterprise import router as enterprise_router  # noqa: E402
+from routes_participant_analytics import router as participant_analytics_router  # noqa: E402
+from routes_team_onboarding import router as team_onboarding_router  # noqa: E402
+from routes_transcription import router as transcription_router  # noqa: E402
 
+app.include_router(team_onboarding_router)
+app.include_router(transcription_router)
+app.include_router(participant_analytics_router)
 app.include_router(enterprise_router)

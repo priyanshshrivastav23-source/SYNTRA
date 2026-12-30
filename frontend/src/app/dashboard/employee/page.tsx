@@ -15,18 +15,39 @@ import {
   Video,
 } from "lucide-react";
 import { api, formatSecondsClock, getGoogleLoginUrl, roleHomePath } from "@/lib/api";
-import type { EmployeeDashboardData } from "@/lib/types";
+import type { EmployeeDashboardData, TeamOverviewItem } from "@/lib/types";
 import { ActivityRing } from "@/components/ActivityRing";
 import { DashboardShell, type NavItem } from "@/components/DashboardShell";
+import { useLiveTranscription } from "@/components/LiveTranscriptionContext";
+import { MeetingConsentModal } from "@/components/MeetingConsentModal";
 import { MeetingListCard } from "@/components/MeetingListCard";
+import { WorkspaceSkeleton } from "@/components/WorkspaceSkeleton";
 
 export default function EmployeeDashboardPage() {
   const router = useRouter();
   const [data, setData] = useState<EmployeeDashboardData | null>(null);
+  const [teamOverview, setTeamOverview] = useState<TeamOverviewItem[]>([]);
+  const [teamLoading, setTeamLoading] = useState(true);
+  const [teamError, setTeamError] = useState<string | null>(null);
   const [section, setSection] = useState("overview");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [consentOpen, setConsentOpen] = useState(false);
+  const { startMeetingTranscription } = useLiveTranscription();
+
+  async function loadTeamOverview() {
+    setTeamLoading(true);
+    setTeamError(null);
+    try {
+      const ov = await api.getMyTeamOverview();
+      setTeamOverview(ov.teams);
+    } catch (err) {
+      setTeamError(err instanceof Error ? err.message : "Failed to load team details.");
+    } finally {
+      setTeamLoading(false);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -41,9 +62,26 @@ export default function EmployeeDashboardPage() {
         if (me.user.role === "admin" || me.user.role === "manager") {
           // Employee dashboard is allowed for employees; admins/managers go to their own workspace by default
         }
-        const dash = await api.getEmployeeDashboard();
+        const [dash, ovResult] = await Promise.allSettled([
+          api.getEmployeeDashboard(),
+          api.getMyTeamOverview(),
+        ]);
         if (!active) return;
-        setData(dash);
+        if (dash.status === "rejected") {
+          throw dash.reason;
+        }
+        setData(dash.value);
+        if (ovResult.status === "fulfilled") {
+          setTeamOverview(ovResult.value.teams);
+          setTeamError(null);
+        } else {
+          setTeamError(
+            ovResult.reason instanceof Error
+              ? ovResult.reason.message
+              : "Failed to load team details."
+          );
+        }
+        setTeamLoading(false);
       } catch (err) {
         if (!active) return;
         const msg = err instanceof Error ? err.message : "Failed to load dashboard.";
@@ -61,6 +99,17 @@ export default function EmployeeDashboardPage() {
     };
   }, [router]);
 
+  useEffect(() => {
+    const onReportReady = () => {
+      api
+        .getEmployeeDashboard()
+        .then((dash) => setData(dash))
+        .catch(() => undefined);
+    };
+    window.addEventListener("syntra:report-ready", onReportReady);
+    return () => window.removeEventListener("syntra:report-ready", onReportReady);
+  }, []);
+
   const filterMeetings = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (items: EmployeeDashboardData["upcoming_meetings"]) =>
@@ -68,11 +117,7 @@ export default function EmployeeDashboardPage() {
   }, [search]);
 
   if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F5F6F8] text-sm text-slate-500">
-        Loading your Syntra workspace…
-      </div>
-    );
+    return <WorkspaceSkeleton label="Loading your Syntra workspace" />;
   }
 
   if (error || !data) {
@@ -188,14 +233,29 @@ export default function EmployeeDashboardPage() {
               </div>
 
               {nextMeeting?.meeting_link && (
-                <a
-                  href={nextMeeting.meeting_link}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="mt-5 h-10 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-                >
-                  Open Meet link <ExternalLink className="w-3.5 h-3.5" />
-                </a>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setConsentOpen(true)}
+                    className="mt-5 h-10 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    Join Meeting <ExternalLink className="w-3.5 h-3.5" />
+                  </button>
+                  {consentOpen && (
+                    <MeetingConsentModal
+                      meeting={nextMeeting}
+                      onClose={() => setConsentOpen(false)}
+                      onJoinWithTranscription={(opts) =>
+                        startMeetingTranscription(nextMeeting, opts)
+                      }
+                      onJoinWithoutTranscription={() => {
+                        if (nextMeeting.meeting_link) {
+                          window.open(nextMeeting.meeting_link, "_blank", "noopener,noreferrer");
+                        }
+                      }}
+                    />
+                  )}
+                </>
               )}
             </div>
 
@@ -259,27 +319,164 @@ export default function EmployeeDashboardPage() {
       )}
 
       {section === "team" && (
-        <div className="syntra-card p-6">
-          <h2 className="text-base font-semibold text-slate-900 mb-4">My Assigned Teams</h2>
-          {data.teams.length === 0 ? (
-            <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 py-10 text-center text-sm text-slate-500">
+        <div className="space-y-5">
+          {teamLoading ? (
+            <div className="syntra-card p-8 text-center text-sm text-slate-500">
+              Loading your team details…
+            </div>
+          ) : teamError ? (
+            <div className="syntra-card p-6 border border-red-200 bg-red-50/50 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-sm text-red-700">{teamError}</p>
+              <button
+                type="button"
+                onClick={loadTeamOverview}
+                className="h-9 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium"
+              >
+                Retry
+              </button>
+            </div>
+          ) : teamOverview.length === 0 ? (
+            <div className="syntra-card p-10 text-center text-sm text-slate-500">
               No teams assigned yet.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {data.teams.map((team) => (
-                <div key={team.team_id} className="rounded-xl border border-slate-200 p-4">
-                  <div className="font-semibold text-slate-900">{team.team_name}</div>
-                  {team.description && (
-                    <p className="text-xs text-slate-500 mt-1">{team.description}</p>
-                  )}
-                  <div className="mt-3 text-xs text-slate-600 flex gap-4">
-                    <span>{team.manager_ids.length} manager(s)</span>
-                    <span>{team.employee_ids.length} member(s)</span>
+            teamOverview.map((team) => (
+              <div key={team.team_id} className="syntra-card p-6 space-y-6">
+                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+                  <div>
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-600">
+                      Assigned Team
+                    </div>
+                    <h2 className="text-xl font-semibold text-slate-900 mt-0.5">
+                      {team.team_name}
+                    </h2>
+                    {team.description && (
+                      <p className="text-sm text-slate-500 mt-1">{team.description}</p>
+                    )}
+                  </div>
+                  <span className="px-3 py-1 rounded-full bg-slate-100 text-xs font-semibold text-slate-700">
+                    {team.total_members} member{team.total_members === 1 ? "" : "s"}
+                  </span>
+                </div>
+
+                {/* Reporting Manager & SPOC */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
+                      Reporting Manager
+                    </h3>
+                    {team.reporting_manager ? (
+                      <div className="rounded-xl bg-amber-50/50 border border-amber-200/70 p-4 flex items-center gap-3">
+                        {team.reporting_manager.picture ? (
+                          <img
+                            src={team.reporting_manager.picture}
+                            alt={team.reporting_manager.name}
+                            className="h-10 w-10 rounded-full object-cover border border-amber-200"
+                          />
+                        ) : (
+                          <span className="h-10 w-10 rounded-full bg-amber-600 text-white text-xs font-semibold flex items-center justify-center shrink-0">
+                            {(team.reporting_manager.name || "M").slice(0, 2).toUpperCase()}
+                          </span>
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-semibold text-slate-900 truncate">
+                              {team.reporting_manager.name}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-semibold shrink-0">
+                              Reporting Manager
+                            </span>
+                          </div>
+                          <div className="text-xs text-slate-600 truncate">
+                            {team.reporting_manager.google_email}
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500">No Reporting Manager assigned yet.</p>
+                    )}
+                  </div>
+
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
+                      SPOC (Single Point of Contact)
+                    </h3>
+                    {team.spoc ? (
+                      <div className="rounded-xl bg-cyan-50/50 border border-cyan-200/70 p-4 flex items-center gap-3">
+                        {team.spoc.picture ? (
+                          <img
+                            src={team.spoc.picture}
+                            alt={team.spoc.name}
+                            className="h-10 w-10 rounded-full object-cover border border-cyan-200"
+                          />
+                        ) : (
+                          <span className="h-10 w-10 rounded-full bg-cyan-600 text-white text-xs font-semibold flex items-center justify-center shrink-0">
+                            {(team.spoc.name || "S").slice(0, 2).toUpperCase()}
+                          </span>
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 truncate">
+                            {team.spoc.name}
+                          </div>
+                          <div className="text-xs text-slate-600 truncate">
+                            {team.spoc.google_email}
+                          </div>
+                          {(team.spoc.designation || team.spoc_designation) && (
+                            <div className="text-[11px] text-cyan-800 truncate">
+                              {team.spoc.designation || team.spoc_designation}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500">No SPOC assigned yet.</p>
+                    )}
                   </div>
                 </div>
-              ))}
-            </div>
+
+                {/* Team Members Roster */}
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
+                    Team Members ({team.employees.length})
+                  </h3>
+                  {team.employees.length === 0 ? (
+                    <p className="text-xs text-slate-500">No teammates have joined this team yet.</p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {team.employees.map((emp) => (
+                        <div
+                          key={emp.user_id}
+                          className="rounded-xl border border-slate-200 p-3.5 flex items-center gap-3"
+                        >
+                          {emp.picture ? (
+                            <img
+                              src={emp.picture}
+                              alt={emp.name}
+                              className="h-9 w-9 rounded-full object-cover border border-slate-200"
+                            />
+                          ) : (
+                            <span className="h-9 w-9 rounded-full bg-slate-900 text-white text-[11px] font-semibold flex items-center justify-center shrink-0">
+                              {(emp.name || "E").slice(0, 2).toUpperCase()}
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-900 truncate">
+                              {emp.name}
+                              {emp.user_id === data.user.user_id && (
+                                <span className="ml-1.5 text-[10px] text-blue-600">(You)</span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {emp.google_email}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))
           )}
         </div>
       )}

@@ -65,6 +65,81 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes syntra-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes syntra-drift-a {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-3deg);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translate3d(18px, -14px, 0) rotate(2deg);
+    opacity: 0.65;
+  }
+}
+
+@keyframes syntra-drift-b {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(4deg);
+    opacity: 0.38;
+  }
+  50% {
+    transform: translate3d(-16px, 16px, 0) rotate(-2deg);
+    opacity: 0.58;
+  }
+}
+
+@keyframes syntra-chip-in {
+  0% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes syntra-chip-out {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+}
+
+.syntra-chip-enter {
+  animation: syntra-chip-in 180ms ease-out forwards;
+}
+
+.syntra-chip-exit {
+  animation: syntra-chip-out 140ms ease-in forwards;
+}
+
+.syntra-skeleton {
+  background: linear-gradient(90deg, #eef0f4 25%, #f8f9fb 50%, #eef0f4 75%);
+  background-size: 200% 100%;
+  animation: syntra-shimmer 1.6s ease-in-out infinite;
+}
+
+.syntra-blur-block-a {
+  animation: syntra-drift-a 7s ease-in-out infinite;
+}
+
+.syntra-blur-block-b {
+  animation: syntra-drift-b 9s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

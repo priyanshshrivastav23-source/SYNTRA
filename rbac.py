@@ -110,6 +110,7 @@ def get_google_connection_status(google_email: str) -> dict[str, Any]:
             "status": "not_connected",
             "has_calendar_scope": False,
             "has_meet_scope": False,
+            "has_gmail_send_scope": False,
             "needs_reconnect": False,
         }
 
@@ -121,11 +122,13 @@ def get_google_connection_status(google_email: str) -> dict[str, Any]:
             "status": "reconnect_required",
             "has_calendar_scope": False,
             "has_meet_scope": False,
+            "has_gmail_send_scope": False,
             "needs_reconnect": True,
         }
 
     has_cal = creds.has_scopes(["https://www.googleapis.com/auth/calendar.readonly"])
     has_meet = creds.has_scopes(["https://www.googleapis.com/auth/meetings.space.readonly"])
+    has_gmail = creds.has_scopes(["https://www.googleapis.com/auth/gmail.send"])
     needs_reconnect = (creds.expired and not creds.refresh_token) or not (has_cal and has_meet)
 
     return {
@@ -133,6 +136,7 @@ def get_google_connection_status(google_email: str) -> dict[str, Any]:
         "status": "reconnect_required" if needs_reconnect else "connected",
         "has_calendar_scope": has_cal,
         "has_meet_scope": has_meet,
+        "has_gmail_send_scope": has_gmail,
         "needs_reconnect": needs_reconnect,
     }
 
@@ -215,13 +219,20 @@ def serialize_user(doc: dict[str, Any], include_connection: bool = False) -> dic
 
 
 def serialize_team(doc: dict[str, Any]) -> dict[str, Any]:
+    manager_ids = list(doc.get("manager_ids") or [])
+    reporting_manager_id = doc.get("reporting_manager_id") or doc.get("manager_id") or (manager_ids[0] if manager_ids else None)
     return {
         "team_id": doc["team_id"],
         "organization_id": doc["organization_id"],
         "team_name": doc["team_name"],
         "description": doc.get("description") or "",
-        "manager_ids": list(doc.get("manager_ids") or []),
+        "reporting_manager_id": reporting_manager_id,
+        "manager_id": reporting_manager_id,
+        "spoc_id": doc.get("spoc_id"),
+        "spoc_designation": doc.get("spoc_designation") or "",
+        "manager_ids": manager_ids,
         "employee_ids": list(doc.get("employee_ids") or []),
+        "assignment_history": list(doc.get("assignment_history") or []),
         "created_at": doc.get("created_at"),
     }
 
@@ -235,18 +246,33 @@ def serialize_org(doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def hash_invitation_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
 def serialize_invitation(doc: dict[str, Any]) -> dict[str, Any]:
     return {
         "invitation_id": doc["invitation_id"],
         "organization_id": doc["organization_id"],
-        "code": doc["code"],
+        "code": doc.get("code"),
+        "code_hint": doc.get("code_hint"),
         "role": doc["role"],
         "email": doc.get("email"),
         "team_id": doc.get("team_id"),
+        "team_name": doc.get("team_name"),
+        "manager_name": doc.get("manager_name"),
+        "invited_by": doc.get("invited_by") or doc.get("created_by"),
+        "template_id": doc.get("template_id"),
         "max_uses": doc.get("max_uses", 1),
         "used_count": doc.get("used_count", 0),
         "status": doc.get("status", "active"),
+        "email_status": doc.get("email_status"),
+        "email_error": doc.get("email_error"),
+        "gmail_message_id": doc.get("gmail_message_id"),
+        "delivery_attempts": doc.get("delivery_attempts", 0),
+        "last_attempt_at": doc.get("last_attempt_at"),
         "expires_at": doc.get("expires_at"),
+        "accepted_at": doc.get("accepted_at"),
         "created_by": doc.get("created_by"),
         "created_at": doc.get("created_at"),
     }
@@ -366,6 +392,7 @@ def get_accessible_teams(db: Database, user: dict[str, Any]) -> list[dict[str, A
 def assign_user_to_team(db: Database, team: dict[str, Any], target_user: dict[str, Any], field: str) -> None:
     if field not in ("manager_ids", "employee_ids"):
         raise ValueError("Invalid team membership field.")
+    membership_role = "manager" if field == "manager_ids" else "employee"
     db.teams.update_one(
         {"team_id": team["team_id"]},
         {"$addToSet": {field: target_user["user_id"]}},
@@ -373,6 +400,18 @@ def assign_user_to_team(db: Database, team: dict[str, Any], target_user: dict[st
     db.users.update_one(
         {"user_id": target_user["user_id"]},
         {"$addToSet": {"team_ids": team["team_id"]}},
+    )
+    db.team_memberships.update_one(
+        {"team_id": team["team_id"], "user_id": target_user["user_id"]},
+        {
+            "$set": {
+                "organization_id": team["organization_id"],
+                "membership_role": membership_role,
+                "status": "active",
+            },
+            "$setOnInsert": {"joined_at": utc_now_iso()},
+        },
+        upsert=True,
     )
 
 
@@ -386,6 +425,9 @@ def remove_user_from_team(db: Database, team: dict[str, Any], target_user_id: st
     db.users.update_one(
         {"user_id": target_user_id},
         {"$pull": {"team_ids": team["team_id"]}},
+    )
+    db.team_memberships.delete_one(
+        {"team_id": team["team_id"], "user_id": target_user_id}
     )
 
 
