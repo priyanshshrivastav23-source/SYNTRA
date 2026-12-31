@@ -7,6 +7,27 @@ Enterprise **Meeting Intelligence Platform** combining:
 - **Optional Bot & Extension Telemetry** supporting **Recall.ai** (Svix-verified webhooks + separate-stream/speaker-timeline diarization + artifact sync), **Meeting BaaS v2.9.5** webhooks, self-hosted **Vexa** (Apache-2.0), and a **Chrome Extension** (`chrome-extension/`) for local mic/camera controls, active-speaker glow, and experimental video-tile aspect-ratio sampling.
 - **Next.js 15 Frontend** with an animated landing page, Google OAuth onboarding & invitation flows, role-specific dashboards (**Admin**, **Manager**, **Employee**), live floating transcription UI, and structured meeting reports.
 
+## Screenshots
+
+### Landing & Interactive Experience
+| Hero & Live Schedule | Interactive Multilingual Transcript & AI Preview |
+|---|---|
+| ![Syntra Hero](docs/screenshots/landing-hero.jpg) | ![Syntra Interactive Pipeline](docs/screenshots/landing-interactive.jpg) |
+
+### Platform Capabilities & Role Workspaces
+| Full-Stack Meeting Intelligence | Role-Based Workspaces (Admin / Manager / Employee) |
+|---|---|
+| ![Syntra Features](docs/screenshots/landing-features.jpg) | ![Syntra Roles](docs/screenshots/landing-roles.jpg) |
+
+### Authentication & Employee Dashboard *(sensitive details redacted)*
+| Google OAuth Sign In | Employee Overview (Calendar & Meet Sync) |
+|---|---|
+| ![Syntra Sign In](docs/screenshots/auth-signin.jpg) | ![Employee Overview](docs/screenshots/dashboard-overview.png) |
+
+| Attendance & Completed Meeting Reports |
+|---|
+| ![Employee Attendance](docs/screenshots/dashboard-attendance.png) |
+
 ## Project Structure
 
 ```text
