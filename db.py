@@ -158,22 +158,165 @@ def check_db_health() -> dict:
         }
 
 
+def _ensure_index_with_options(
+    collection,
+    keys: list[tuple[str, int]],
+    *,
+    unique: bool = False,
+    sparse: bool = False,
+) -> None:
+    """Create an index, safely replacing it if an existing index on the same key conflicts on unique/sparse."""
+    existing_info = collection.index_information()
+    expected_key = list(keys)
+    for name, info in existing_info.items():
+        if name == "_id_":
+            continue
+        if list(info.get("key") or []) == expected_key:
+            same_unique = bool(info.get("unique", False)) == unique
+            same_sparse = bool(info.get("sparse", False)) == sparse
+            if same_unique and same_sparse:
+                return
+            logger.info(
+                "Replacing conflicting index '%s' on %s (unique=%s->%s, sparse=%s->%s).",
+                name,
+                collection.name,
+                bool(info.get("unique", False)),
+                unique,
+                bool(info.get("sparse", False)),
+                sparse,
+            )
+            collection.drop_index(name)
+            break
+
+    kwargs: dict = {}
+    if unique:
+        kwargs["unique"] = True
+    if sparse:
+        kwargs["sparse"] = True
+    collection.create_index(keys, **kwargs)
+
+
 def ensure_indexes(db: Database) -> None:
-    db.organizations.create_index([("organization_id", ASCENDING)], unique=True)
-    db.teams.create_index([("team_id", ASCENDING)], unique=True)
-    db.teams.create_index([("organization_id", ASCENDING)])
-    db.users.create_index([("user_id", ASCENDING)], unique=True)
-    db.users.create_index([("google_email", ASCENDING)], unique=True)
-    db.users.create_index([("organization_id", ASCENDING), ("role", ASCENDING)])
-    db.meeting_assignments.create_index(
+    _ensure_index_with_options(db.organizations, [("organization_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(db.teams, [("team_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(db.teams, [("organization_id", ASCENDING)])
+    _ensure_index_with_options(db.users, [("user_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(db.users, [("google_email", ASCENDING)], unique=True)
+    _ensure_index_with_options(db.users, [("organization_id", ASCENDING), ("role", ASCENDING)])
+    _ensure_index_with_options(
+        db.meeting_assignments,
         [("organization_id", ASCENDING), ("meeting_key", ASCENDING)],
         unique=True,
     )
-    db.meeting_assignments.create_index([("team_id", ASCENDING)])
-    db.invitations.create_index([("invitation_id", ASCENDING)], unique=True)
-    db.invitations.create_index([("code", ASCENDING)], unique=True)
-    db.invitations.create_index([("organization_id", ASCENDING), ("status", ASCENDING)])
-    db.access_requests.create_index([("request_id", ASCENDING)], unique=True)
-    db.access_requests.create_index([("work_email", ASCENDING)])
-    db.access_requests.create_index([("status", ASCENDING)])
-    db.access_requests.create_index([("organization_id", ASCENDING), ("status", ASCENDING)])
+    _ensure_index_with_options(db.meeting_assignments, [("team_id", ASCENDING)])
+    _ensure_index_with_options(db.invitations, [("invitation_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(db.invitations, [("code", ASCENDING)], unique=True, sparse=True)
+    _ensure_index_with_options(db.invitations, [("code_hash", ASCENDING)], unique=True, sparse=True)
+    _ensure_index_with_options(db.invitations, [("token_hash", ASCENDING)], unique=True, sparse=True)
+    _ensure_index_with_options(
+        db.invitations,
+        [("organization_id", ASCENDING), ("status", ASCENDING), ("expires_at", ASCENDING)],
+    )
+    _ensure_index_with_options(
+        db.team_memberships,
+        [("team_id", ASCENDING), ("user_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(db.team_memberships, [("user_id", ASCENDING), ("status", ASCENDING)])
+    _ensure_index_with_options(db.notifications, [("notification_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(
+        db.notifications,
+        [("user_id", ASCENDING), ("read_status", ASCENDING), ("created_at", ASCENDING)],
+    )
+    _ensure_index_with_options(
+        db.push_subscriptions,
+        [("user_id", ASCENDING), ("endpoint", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(db.access_requests, [("request_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(db.access_requests, [("work_email", ASCENDING)])
+    _ensure_index_with_options(db.access_requests, [("status", ASCENDING)])
+    _ensure_index_with_options(db.access_requests, [("organization_id", ASCENDING), ("status", ASCENDING)])
+
+    # Live transcription & AI meeting intelligence indexes
+    _ensure_index_with_options(db.transcription_sessions, [("session_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(
+        db.transcription_sessions,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("started_at", ASCENDING)],
+    )
+    _ensure_index_with_options(
+        db.transcript_segments,
+        [("meeting_id", ASCENDING), ("segment_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.transcript_segments,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("start_ms", ASCENDING)],
+    )
+    _ensure_index_with_options(
+        db.meeting_summaries,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(db.action_items, [("action_item_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(
+        db.action_items,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING)],
+    )
+    _ensure_index_with_options(
+        db.meeting_speakers,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("speaker_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.participant_identity_mappings,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("provider_participant_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.participant_device_observations,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("participant_key", ASCENDING)],
+        unique=True,
+    )
+    # Participant Activity & Device Analytics indexes
+    _ensure_index_with_options(
+        db.participant_activity_events,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("event_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.participant_activity_events,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("participant_id", ASCENDING), ("timestamp", ASCENDING)],
+    )
+    _ensure_index_with_options(
+        db.participant_activity_summary,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("participant_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.participant_device_sessions,
+        [
+            ("organization_id", ASCENDING),
+            ("meeting_id", ASCENDING),
+            ("participant_id", ASCENDING),
+            ("participant_session_id", ASCENDING),
+        ],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.meeting_participants,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("participant_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.meet_native_transcript_entries,
+        [("organization_id", ASCENDING), ("conference_record_id", ASCENDING), ("entry_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.workspace_subscriptions,
+        [("subscription_name", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(db.ingest_jobs, [("job_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(db.ingest_jobs, [("status", ASCENDING), ("next_retry_at", ASCENDING)])

@@ -9,7 +9,7 @@ from urllib.parse import quote, urlparse
 
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from google.auth.exceptions import RefreshError
@@ -26,6 +26,12 @@ from oauthlib.oauth2.rfc6749.errors import (
 )
 from starlette.middleware.sessions import SessionMiddleware
 
+from db import get_db
+from rbac import authorize_meeting_access, get_current_user
+from reliability import configure_structured_logging
+
+configure_structured_logging()
+
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -39,6 +45,7 @@ if not SESSION_SECRET:
 
 CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
 MEET_SCOPE = "https://www.googleapis.com/auth/meetings.space.readonly"
+GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 OPENID_SCOPE = "openid"
 EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
 PROFILE_SCOPE = "https://www.googleapis.com/auth/userinfo.profile"
@@ -50,6 +57,8 @@ SCOPES = [
     CALENDAR_SCOPE,
     MEET_SCOPE,
 ]
+
+ADMIN_GMAIL_SCOPES = [*SCOPES, GMAIL_SEND_SCOPE]
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").strip().rstrip("/")
 USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
@@ -116,6 +125,25 @@ def _clear_oauth_session(request: Request) -> None:
     request.session.pop("code_verifier", None)
     request.session.pop("redirect_frontend", None)
     request.session.pop("entry_context", None)
+    request.session.pop("return_to", None)
+    request.session.pop("include_gmail", None)
+
+
+def _clear_identity_session(request: Request) -> None:
+    request.session.pop("google_email", None)
+    request.session.pop("google_name", None)
+    request.session.pop("google_picture", None)
+    request.session.pop("google_sub", None)
+
+
+def _safe_return_to(raw_path: str | None) -> str | None:
+    if not raw_path:
+        return None
+    candidate = raw_path.strip()
+    # Allow only same-origin relative frontend paths (prevents open redirects).
+    if candidate.startswith("/") and not candidate.startswith("//") and "\\" not in candidate:
+        return candidate
+    return None
 
 
 def _fetch_google_userinfo(credentials: Credentials) -> dict:
@@ -183,12 +211,16 @@ def _load_client_config() -> dict:
 
 
 # 1. Create OAuth flow
-def create_flow(state: str | None = None, code_verifier: str | None = None) -> Flow:
+def create_flow(
+    state: str | None = None,
+    code_verifier: str | None = None,
+    scopes: list[str] | None = None,
+) -> Flow:
     client_config = _load_client_config()
 
     flow = Flow.from_client_config(
         client_config,
-        scopes=SCOPES,
+        scopes=scopes or SCOPES,
         state=state,
         code_verifier=code_verifier,
         redirect_uri=REDIRECT_URI,
@@ -207,7 +239,16 @@ def health_db():
 # 2. Start Google login
 @app.get("/auth/admin/login")
 def admin_google_login():
-    return RedirectResponse("/auth/google/login?next=frontend&entry=admin", status_code=307)
+    return RedirectResponse("/auth/google/login?next=frontend&entry=admin&select_account=1", status_code=307)
+
+
+@app.get("/auth/gmail/connect")
+def connect_gmail_scope(return_to: str | None = Query(default="/dashboard/admin")):
+    safe = _safe_return_to(return_to) or "/dashboard/admin"
+    return RedirectResponse(
+        f"/auth/google/login?next=frontend&include_gmail=1&select_account=1&return_to={quote(safe, safe='')}",
+        status_code=307,
+    )
 
 
 @app.get("/auth/google/login")
@@ -215,6 +256,9 @@ def google_login(
     request: Request,
     next: str | None = Query(default=None),
     entry: str | None = Query(default=None),
+    select_account: int = Query(default=0),
+    include_gmail: int = Query(default=0),
+    return_to: str | None = Query(default=None),
 ):
     # Ensure session cookie is set on the exact same host as REDIRECT_URI
     # (prevents state-missing errors when visiting 127.0.0.1 vs localhost).
@@ -229,11 +273,19 @@ def google_login(
         )
         return RedirectResponse(canonical_login_url, status_code=307)
 
+    # Clear stale identity before a fresh account-selection or invite sign-in
+    # to prevent cross-account bleed and session fixation.
+    if select_account or entry == "invite" or next == "frontend":
+        _clear_identity_session(request)
+
+    requested_scopes = ADMIN_GMAIL_SCOPES if include_gmail else SCOPES
+    prompt_value = "select_account consent" if (select_account or entry == "invite" or next == "frontend") else "consent"
+
     try:
-        flow = create_flow()
+        flow = create_flow(scopes=requested_scopes)
         authorization_url, state = flow.authorization_url(
             access_type="offline",
-            prompt="consent",
+            prompt=prompt_value,
         )
     except HTTPException:
         raise
@@ -246,14 +298,21 @@ def google_login(
 
     request.session["oauth_state"] = state
     request.session["code_verifier"] = flow.code_verifier
+    request.session["include_gmail"] = bool(include_gmail)
     if next == "frontend":
         request.session["redirect_frontend"] = True
     else:
         request.session.pop("redirect_frontend", None)
-    if entry == "admin":
-        request.session["entry_context"] = "admin"
+    if entry:
+        request.session["entry_context"] = entry
     else:
         request.session.pop("entry_context", None)
+
+    safe_return = _safe_return_to(return_to)
+    if safe_return:
+        request.session["return_to"] = safe_return
+    else:
+        request.session.pop("return_to", None)
 
     return RedirectResponse(authorization_url)
 
@@ -298,9 +357,11 @@ def google_callback(request: Request):
         )
 
     code_verifier = request.session.get("code_verifier")
+    include_gmail = bool(request.session.get("include_gmail"))
+    callback_scopes = ADMIN_GMAIL_SCOPES if include_gmail else SCOPES
 
     try:
-        flow = create_flow(state=expected_state, code_verifier=code_verifier)
+        flow = create_flow(state=expected_state, code_verifier=code_verifier, scopes=callback_scopes)
         flow.fetch_token(authorization_response=str(request.url))
     except HTTPException:
         _clear_oauth_session(request)
@@ -345,6 +406,7 @@ def google_callback(request: Request):
     token_data = json.loads(credentials.to_json())
     redirect_to_frontend = bool(request.session.get("redirect_frontend"))
     entry_context = request.session.get("entry_context")
+    return_to = _safe_return_to(request.session.get("return_to"))
 
     # Preserve an existing refresh_token if Google omitted one on re-authorization.
     if not token_data.get("refresh_token") and TOKEN_FILE.exists():
@@ -379,6 +441,8 @@ def google_callback(request: Request):
     _clear_oauth_session(request)
 
     if redirect_to_frontend:
+        if return_to:
+            return RedirectResponse(f"{FRONTEND_URL}{return_to}", status_code=302)
         suffix = "?entry=admin" if entry_context == "admin" else ""
         return RedirectResponse(f"{FRONTEND_URL}/auth/callback{suffix}", status_code=302)
 
@@ -873,9 +937,8 @@ def _find_calendar_event_for_conference(
 
 # 5. Fetch calendar events
 @app.get("/calendar/events")
-def get_calendar_events(request: Request = None):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[CALENDAR_SCOPE], google_email=session_email)
+def get_calendar_events(user: dict = Depends(get_current_user)):
+    credentials = get_credentials(required_scopes=[CALENDAR_SCOPE], google_email=user["google_email"])
 
     try:
         now = datetime.now(timezone.utc)
@@ -949,12 +1012,11 @@ def get_calendar_events(request: Request = None):
 # 6. List completed Google Meet conference records
 @app.get("/meet/conferences")
 def list_meet_conferences(
-    request: Request = None,
     page_size: int = Query(default=25, ge=1, le=100),
     page_token: str | None = Query(default=None),
+    user: dict = Depends(get_current_user),
 ):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=session_email)
+    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=user["google_email"])
     session = AuthorizedSession(credentials)
 
     params: dict[str, str | int] = {"pageSize": page_size}
@@ -1041,12 +1103,12 @@ def list_meet_conferences(
 @app.get("/meet/conferences/{conference_record_id}/participants")
 def list_meet_participants(
     conference_record_id: str,
-    request: Request = None,
     page_size: int = Query(default=100, ge=1, le=250),
     page_token: str | None = Query(default=None),
+    user: dict = Depends(get_current_user),
 ):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=session_email)
+    authorize_meeting_access(get_db(), user, conference_record_id.strip())
+    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=user["google_email"])
     session = AuthorizedSession(credentials)
 
     safe_record_id = quote(conference_record_id.strip(), safe="")
@@ -1075,12 +1137,12 @@ def list_meet_participants(
 def list_meet_participant_sessions(
     conference_record_id: str,
     participant_id: str,
-    request: Request = None,
     page_size: int = Query(default=100, ge=1, le=250),
     page_token: str | None = Query(default=None),
+    user: dict = Depends(get_current_user),
 ):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=session_email)
+    authorize_meeting_access(get_db(), user, conference_record_id.strip())
+    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=user["google_email"])
     session = AuthorizedSession(credentials)
 
     safe_record_id = quote(conference_record_id.strip(), safe="")
@@ -1095,13 +1157,10 @@ def list_meet_participant_sessions(
         params=params,
     )
     sessions_out = []
-    known_durations: list[int] = []
     for raw_session in payload.get("participantSessions") or []:
         join_time = raw_session.get("startTime")
         leave_time = raw_session.get("endTime")
         duration = _duration_seconds(join_time, leave_time)
-        if duration is not None:
-            known_durations.append(duration)
         session_name = raw_session.get("name", "")
         sessions_out.append({
             "session_id": session_name.rsplit("/", 1)[-1] if session_name else None,
@@ -1113,7 +1172,8 @@ def list_meet_participant_sessions(
             "duration_formatted": _format_duration(duration),
         })
 
-    total_seconds = sum(known_durations) if known_durations else None
+    from meet_sync_service import compute_session_interval_union_seconds
+    total_seconds, _ = compute_session_interval_union_seconds(sessions_out)
     return {
         "conference_record_id": conference_record_id.strip(),
         "participant_id": participant_id.strip(),
@@ -1130,9 +1190,12 @@ def list_meet_participant_sessions(
 
 # 8. Generate combined Calendar + Meet conference report
 @app.get("/meet/conferences/{conference_record_id}/report")
-def get_meet_conference_report(conference_record_id: str, request: Request = None):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=session_email)
+def get_meet_conference_report(
+    conference_record_id: str,
+    user: dict = Depends(get_current_user),
+):
+    authorize_meeting_access(get_db(), user, conference_record_id.strip())
+    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=user["google_email"])
     session = AuthorizedSession(credentials)
 
     record_id = conference_record_id.strip()
@@ -1174,13 +1237,10 @@ def get_meet_conference_report(conference_record_id: str, request: Request = Non
                 items_key="participantSessions",
                 page_size=250,
             )
-            known_durations: list[int] = []
             for raw_session in raw_sessions:
                 join_time = raw_session.get("startTime")
                 leave_time = raw_session.get("endTime")
                 duration = _duration_seconds(join_time, leave_time)
-                if duration is not None:
-                    known_durations.append(duration)
                 session_name = raw_session.get("name", "")
                 sessions_out.append({
                     "session_id": session_name.rsplit("/", 1)[-1] if session_name else None,
@@ -1191,8 +1251,11 @@ def get_meet_conference_report(conference_record_id: str, request: Request = Non
                     "duration_seconds": duration,
                     "duration_formatted": _format_duration(duration),
                 })
-            if known_durations:
-                total_seconds = sum(known_durations)
+            from meet_sync_service import compute_session_interval_union_seconds
+            total_seconds, _ = compute_session_interval_union_seconds(
+                sessions_out,
+                conference_end_time=actual_end,
+            )
 
         actual_participants.append({
             **participant,
@@ -1247,5 +1310,11 @@ def get_meet_conference_report(conference_record_id: str, request: Request = Non
 
 
 from routes_enterprise import router as enterprise_router  # noqa: E402
+from routes_participant_analytics import router as participant_analytics_router  # noqa: E402
+from routes_team_onboarding import router as team_onboarding_router  # noqa: E402
+from routes_transcription import router as transcription_router  # noqa: E402
 
+app.include_router(team_onboarding_router)
+app.include_router(transcription_router)
+app.include_router(participant_analytics_router)
 app.include_router(enterprise_router)

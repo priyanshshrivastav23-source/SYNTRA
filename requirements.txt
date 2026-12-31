@@ -8,3 +8,7 @@ itsdangerous>=2.2.0
 requests>=2.32.0
 pymongo>=4.10.0
 dnspython>=2.7.0
+google-genai>=1.0.0
+websockets>=13.0
+numpy>=2.0.0
+sherpa-onnx>=2.0.0

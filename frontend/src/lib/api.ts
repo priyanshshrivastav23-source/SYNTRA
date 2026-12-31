@@ -4,21 +4,36 @@ import type {
   AuthMeResponse,
   EmployeeDashboardData,
   InvitationItem,
+  InvitationPreview,
+  InvitationTemplate,
+  InvitationTemplateId,
   ManagerDashboardData,
   MeetingReport,
+  NotificationItem,
   Organization,
   Role,
   Team,
+  TeamOverviewItem,
   UserProfile,
 } from "./types";
 
 export const API_BASE =
   (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
 
-export function getGoogleLoginUrl(entry?: "admin"): string {
-  return entry === "admin"
-    ? `${API_BASE}/auth/admin/login`
-    : `${API_BASE}/auth/google/login?next=frontend`;
+export function getGoogleLoginUrl(
+  entry?: "admin" | "invite",
+  options?: { selectAccount?: boolean; returnTo?: string }
+): string {
+  if (entry === "admin") return `${API_BASE}/auth/admin/login`;
+  const params = new URLSearchParams({ next: "frontend" });
+  if (entry === "invite") params.set("entry", "invite");
+  if (options?.selectAccount ?? true) params.set("select_account", "1");
+  if (options?.returnTo) params.set("return_to", options.returnTo);
+  return `${API_BASE}/auth/google/login?${params.toString()}`;
+}
+
+export function getGmailConnectUrl(returnTo = "/dashboard/admin"): string {
+  return `${API_BASE}/auth/gmail/connect?return_to=${encodeURIComponent(returnTo)}`;
 }
 
 export class ApiError extends Error {
@@ -45,7 +60,16 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     let detail = `Request failed (${res.status})`;
     try {
       const body = await res.json();
-      if (body?.detail) detail = String(body.detail);
+      if (Array.isArray(body?.detail)) {
+        detail = body.detail
+          .map((item: { loc?: string[]; msg?: string }) => {
+            const field = item.loc ? item.loc[item.loc.length - 1] : "";
+            return field ? `${field}: ${item.msg || "invalid"}` : item.msg || "Invalid value";
+          })
+          .join("; ");
+      } else if (body?.detail) {
+        detail = String(body.detail);
+      }
     } catch {
       // keep default detail
     }
@@ -75,8 +99,15 @@ export const api = {
       role?: "manager" | "employee";
       organization_name?: string | null;
       team_name?: string | null;
+      manager_name?: string | null;
       email_restricted?: boolean;
+      account_mismatch?: boolean;
+      invited_email?: string | null;
+      signed_in_email?: string | null;
     }>(`/invitations/validate?code=${encodeURIComponent(code)}`),
+
+  listInvitationTemplates: () =>
+    apiFetch<{ templates: InvitationTemplate[] }>("/invitations/templates"),
 
   onboardingRegister: (payload: {
     requested_role: "manager" | "employee";
@@ -138,6 +169,136 @@ export const api = {
       `/admin/invitations/${encodeURIComponent(invitationId)}`,
       { method: "DELETE" }
     ),
+
+  // Team creation with Manager assignment & Gmail employee invitations
+  createTeamWithInvites: (payload: {
+    team_name: string;
+    description?: string;
+    manager_id?: string | null;
+    reporting_manager_id?: string | null;
+    spoc_id?: string | null;
+    spoc_designation?: string;
+    employee_emails: string[];
+    template_id?: InvitationTemplateId;
+    expires_in_days?: number;
+  }) =>
+    apiFetch<{
+      team: Team;
+      manager: UserProfile | null;
+      template_id: InvitationTemplateId;
+      invitations: InvitationItem[];
+      gmail_send_connected: boolean;
+      emails_sent_count: number;
+      emails_failed_count: number;
+      emails_skipped_count: number;
+      emails_pending_gmail_count: number;
+    }>("/admin/teams/create-with-invites", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateTeam: (
+    teamId: string,
+    payload: {
+      team_name?: string;
+      description?: string;
+      manager_id?: string | null;
+      reporting_manager_id?: string | null;
+      spoc_id?: string | null;
+      spoc_designation?: string;
+    }
+  ) =>
+    apiFetch<{ team: Team }>(`/admin/teams/${encodeURIComponent(teamId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  listTeamSummaries: () =>
+    apiFetch<{ total_teams: number; teams: TeamOverviewItem[] }>("/admin/teams/summaries"),
+
+  getTeamSummary: (teamId: string) =>
+    apiFetch<{ team: TeamOverviewItem }>(`/admin/teams/${encodeURIComponent(teamId)}/summary`),
+
+  addTeamInvitations: (
+    teamId: string,
+    employee_emails: string[],
+    template_id: InvitationTemplateId = "professional",
+    expires_in_days = 7
+  ) =>
+    apiFetch<{
+      invitations: InvitationItem[];
+      emails_sent_count: number;
+      emails_failed_count: number;
+      emails_skipped_count: number;
+      emails_pending_gmail_count: number;
+    }>(`/admin/teams/${encodeURIComponent(teamId)}/invitations`, {
+      method: "POST",
+      body: JSON.stringify({ employee_emails, template_id, expires_in_days }),
+    }),
+
+  listTeamInvitations: (status?: string, teamId?: string) => {
+    const params = new URLSearchParams();
+    if (status) params.set("status", status);
+    if (teamId) params.set("team_id", teamId);
+    const qs = params.toString();
+    return apiFetch<{ total_invitations: number; invitations: InvitationItem[] }>(
+      `/admin/invitations/team${qs ? `?${qs}` : ""}`
+    );
+  },
+
+  resendTeamInvitation: (invitationId: string, templateId?: InvitationTemplateId) =>
+    apiFetch<{ invitation: InvitationItem }>(
+      `/admin/invitations/${encodeURIComponent(invitationId)}/resend`,
+      {
+        method: "POST",
+        body: JSON.stringify(templateId ? { template_id: templateId } : {}),
+      }
+    ),
+
+  revokeTeamInvitation: (invitationId: string) =>
+    apiFetch<{ invitation_id: string; status: string }>(
+      `/admin/invitations/${encodeURIComponent(invitationId)}/revoke`,
+      { method: "POST" }
+    ),
+
+  previewInvitation: (token: string) =>
+    apiFetch<InvitationPreview>(`/invitations/preview?token=${encodeURIComponent(token)}`),
+
+  acceptInvitation: (token: string) =>
+    apiFetch<{
+      status: string;
+      user: UserProfile;
+      organization: Organization | null;
+      team: Team;
+    }>("/invitations/accept", { method: "POST", body: JSON.stringify({ token }) }),
+
+  getMyTeamOverview: () =>
+    apiFetch<{ organization: Organization | null; total_teams: number; teams: TeamOverviewItem[] }>(
+      "/teams/my-overview"
+    ),
+
+  // Notifications & Web Push
+  listNotifications: () =>
+    apiFetch<{ unread_count: number; notifications: NotificationItem[] }>("/notifications"),
+  markNotificationRead: (notificationId: string) =>
+    apiFetch<{ notification_id: string; read_status: boolean }>(
+      `/notifications/${encodeURIComponent(notificationId)}/read`,
+      { method: "POST" }
+    ),
+  markAllNotificationsRead: () =>
+    apiFetch<{ status: string }>("/notifications/read-all", { method: "POST" }),
+  syncMeetingNotifications: () =>
+    apiFetch<{ synced: boolean; checked_events?: number; created_count: number; reason?: string }>(
+      "/notifications/sync-meetings",
+      { method: "POST" }
+    ),
+  getPushPublicKey: () =>
+    apiFetch<{ configured: boolean; public_key: string | null }>("/push/public-key"),
+  subscribePush: (endpoint: string, keys: Record<string, string>) =>
+    apiFetch<{ status: string }>("/push/subscribe", {
+      method: "POST",
+      body: JSON.stringify({ endpoint, keys }),
+    }),
 
   getAdminDashboard: (filters?: {
     manager_id?: string;
@@ -221,7 +382,168 @@ export const api = {
       `/meetings/${encodeURIComponent(conferenceRecordId)}/report${qs}`
     );
   },
+
+  // Live Meeting Transcription & AI Meeting Intelligence
+  startTranscription: (
+    meetingId: string,
+    payload: {
+      meeting_title: string;
+      meeting_link?: string | null;
+      team_id?: string | null;
+      owner_user_id?: string | null;
+    }
+  ) =>
+    apiFetch<{ session: import("./types").TranscriptionSession; ws_path: string }>(
+      `/meetings/${encodeURIComponent(meetingId)}/transcription/start`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  stopTranscription: (
+    meetingId: string,
+    payload: { session_id: string; duration_ms: number; generate_intelligence?: boolean }
+  ) =>
+    apiFetch<{
+      status: string;
+      session: import("./types").TranscriptionSession | null;
+      intelligence_generated: boolean;
+    }>(`/meetings/${encodeURIComponent(meetingId)}/transcription/stop`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getMeetingTranscript: (meetingId: string, query?: string) => {
+    const qs = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
+    return apiFetch<{
+      meeting_id: string;
+      session: import("./types").TranscriptionSession | null;
+      source?: string;
+      total_segments: number;
+      segments: (import("./types").TranscriptSegment & { speaker_display_name?: string })[];
+      speakers?: Array<{ speaker_id: string; display_name?: string }>;
+    }>(`/meetings/${encodeURIComponent(meetingId)}/transcript${qs}`);
+  },
+
+  renameMeetingSpeaker: (meetingId: string, speakerId: string, displayName: string) =>
+    apiFetch<{ speaker: { speaker_id: string; display_name: string } }>(
+      `/meetings/${encodeURIComponent(meetingId)}/speakers/${encodeURIComponent(speakerId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ display_name: displayName }),
+      }
+    ),
+
+  getMeetingSummary: (meetingId: string) =>
+    apiFetch<{
+      meeting_id: string;
+      available: boolean;
+      summary: import("./types").MeetingSummaryData | null;
+    }>(`/meetings/${encodeURIComponent(meetingId)}/summary`),
+
+  regenerateMeetingSummary: (meetingId: string) =>
+    apiFetch<{
+      meeting_id: string;
+      summary: import("./types").MeetingSummaryData;
+      action_items: import("./types").ActionItem[];
+    }>(`/meetings/${encodeURIComponent(meetingId)}/summary/regenerate`, {
+      method: "POST",
+    }),
+
+  getMeetingActionItems: (meetingId: string) =>
+    apiFetch<{
+      meeting_id: string;
+      total: number;
+      action_items: import("./types").ActionItem[];
+    }>(`/meetings/${encodeURIComponent(meetingId)}/action-items`),
+
+  updateActionItemStatus: (
+    meetingId: string,
+    actionItemId: string,
+    status: import("./types").ActionItemStatus
+  ) =>
+    apiFetch<{ action_item: import("./types").ActionItem }>(
+      `/meetings/${encodeURIComponent(meetingId)}/action-items/${encodeURIComponent(actionItemId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      }
+    ),
+
+  recordParticipantActivityEvent: (
+    meetingId: string,
+    payload: {
+      event_type:
+        | "mic_on"
+        | "mic_off"
+        | "camera_on"
+        | "camera_off"
+        | "screen_share_on"
+        | "screen_share_off"
+        | "speech_on"
+        | "speech_off"
+        | "participant_joined"
+        | "participant_left"
+        | "heartbeat"
+        | "capture_lost";
+      timestamp?: string;
+      participant_session_id?: string;
+      participant_name?: string;
+      provider_participant_id?: string;
+      previous_state?: string;
+      new_state?: string;
+      source?: string;
+      user_agent?: string;
+      client_hints?: Record<string, unknown>;
+      video_track_settings?: Record<string, unknown>;
+    }
+  ) =>
+    apiFetch<{ status: string; device_category: string; device_confidence?: string }>(
+      `/meetings/${encodeURIComponent(meetingId)}/analytics/events`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  autoMapSpeakers: (meetingId: string) =>
+    apiFetch<{ meeting_id: string; mapped_count: number; mappings: Record<string, { speaker_id: string; display_name: string; confidence: string }> }>(
+      `/meetings/${encodeURIComponent(meetingId)}/speakers/auto-map`,
+      { method: "POST" }
+    ),
+
+  getParticipantAnalytics: (meetingId: string) =>
+    apiFetch<import("./types").ParticipantAnalyticsResponse>(
+      `/meetings/${encodeURIComponent(meetingId)}/analytics/participants`
+    ),
+
+  syncMeetingParticipants: (meetingId: string) =>
+    apiFetch<import("./types").ParticipantAnalyticsResponse>(
+      `/meetings/${encodeURIComponent(meetingId)}/analytics/sync-participants`,
+      { method: "POST" }
+    ),
+
+  getAdminHealth: () =>
+    apiFetch<{
+      organization_id: string;
+      status: "healthy" | "degraded";
+      failed_ingest_count: number;
+      failed_summary_count: number;
+      failed_ingest_jobs: Array<{ job_id?: string; meeting_id?: string; error?: string; updated_at?: string }>;
+      failed_summaries: Array<{ meeting_id?: string; error?: string; generated_at?: string; model?: string }>;
+    }>("/admin/health"),
+
+  reconcileIngest: () =>
+    apiFetch<{ checked: number; synced: number; failed: number }>("/admin/ingest/reconcile", {
+      method: "POST",
+    }),
 };
+
+export function getTranscriptionWsUrl(wsPath: string): string {
+  const base = API_BASE.replace(/^http/, "ws");
+  return `${base}${wsPath}`;
+}
 
 export function roleHomePath(role: Role): string {
   if (role === "admin") return "/dashboard/admin";

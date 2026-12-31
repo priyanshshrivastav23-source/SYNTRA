@@ -1,55 +1,57 @@
 # Syntra – Meeting Intelligence Platform
 
 Enterprise **Meeting Intelligence Platform** combining:
-- **FastAPI Backend** with Google OAuth 2.0 (PKCE + CSRF state), Google Calendar API v3, Google Meet REST API v2, and backend-enforced RBAC.
-- **MongoDB** for organizational metadata only (organizations, users, roles, teams, manager/employee assignments, and explicit meeting-to-team mappings). Meeting events and attendance stay live in Google APIs.
-- **Next.js Frontend** with an animated landing page, Google OAuth login & onboarding flow, three distinct role-specific dashboards (**Admin**, **Manager**, **Employee**), and session-level meeting detail reports.
+- **FastAPI Backend** with Google OAuth 2.0 (PKCE + CSRF state), Google Calendar API v3, Google Meet REST API v2, Workspace Events v1 / Pub/Sub pull ingest, and unified server-side RBAC.
+- **MongoDB** for organizational metadata, RBAC, transcription sessions/segments, speaker identities, participant activity/device analytics, and ingest job tracking.
+- **Live Multilingual Transcription & AI Intelligence** via Gemini Live (`gemini-3.5-transcribe-live` with 9-minute session rotation & 3s overlap deduplication), dual-channel `AudioWorklet` (`mic` vs `tab`), `WeSpeaker` ResNet34 (`sherpa-onnx`) diarization, Vexa-adapted `GmeetChannelBinder` energy↔glow attribution, and grounded Gemini summaries & action items with segment citation validation.
+- **Optional Bot & Extension Telemetry** supporting **Recall.ai** (Svix-verified webhooks + separate-stream/speaker-timeline diarization + artifact sync), **Meeting BaaS v2.9.5** webhooks, self-hosted **Vexa** (Apache-2.0), and a **Chrome Extension** (`chrome-extension/`) for local mic/camera controls, active-speaker glow, and experimental video-tile aspect-ratio sampling.
+- **Next.js 15 Frontend** with an animated landing page, Google OAuth onboarding & invitation flows, role-specific dashboards (**Admin**, **Manager**, **Employee**), live floating transcription UI, and structured meeting reports.
 
 ## Project Structure
 
 ```text
 syntra-poc/
-├── main.py                # FastAPI app, OAuth 2.0 + PKCE, Calendar v3, Meet REST v2
-├── db.py                  # MongoDB connection manager & indexes
-├── rbac.py                # Roles, permissions, isolated per-user Google token store & guards
-├── routes_enterprise.py   # Auth profile, org, user, team, RBAC dashboards & report APIs
-├── bootstrap_admin.py     # Secure one-time CLI bootstrap for org + initial Admin
-├── requirements.txt       # Python backend dependencies
-├── .env.example           # Example backend environment variables
-├── .gitignore             # Excludes secrets, tokens, venv, and build artifacts
-├── credentials.json       # Google OAuth Web Client config (git-ignored)
-├── .env                   # Local backend secrets (git-ignored)
-├── token.json             # Legacy local OAuth token (git-ignored)
-├── tokens/                # Per-user isolated Google OAuth tokens (git-ignored)
-└── frontend/              # Next.js 15 + React 19 + TypeScript + Tailwind + GSAP + Motion
-    └── src/app/
-        ├── page.tsx                 # Animated landing page
-        ├── login/page.tsx           # Google OAuth login page
-        ├── auth/callback/page.tsx   # OAuth callback & role-aware redirect
-        ├── onboarding/page.tsx      # Pending role assignment / DB status page
-        ├── dashboard/admin/         # Admin organization-wide workspace
-        ├── dashboard/manager/       # Manager assigned-team workspace
-        ├── dashboard/employee/      # Employee personal & team workspace
-        └── meetings/[id]/           # Detailed meeting & session attendance report
+├── main.py                           # FastAPI app, OAuth 2.0 + PKCE, Calendar v3, Meet REST v2
+├── db.py                             # MongoDB connection manager & indexes
+├── rbac.py                           # Unified RBAC policy, roles, per-user Google token store
+├── routes_enterprise.py              # Auth profile, org, team, RBAC dashboards & parallelized report APIs
+├── routes_transcription.py           # Live transcription REST + WebSocket, summaries, action items, speaker rename
+├── routes_participant_analytics.py   # Activity events, Recall/Meeting BaaS webhooks, bot control, Admin health & retention
+├── meet_sync_service.py              # Time-windowed conferenceRecord resolution, interval-union attendance, <30d native transcript copy
+├── workspace_events_service.py       # Google Workspace Events v1 subscriptions & Pub/Sub pull reconciliation
+├── transcription_service.py          # Gemini Live rotation/dedup + optional <30m consented batch pass
+├── speaker_service.py                # WeSpeaker ResNet34 (sherpa-onnx) online speaker diarizer
+├── speaker_identity_service.py       # Vexa-adapted GmeetChannelBinder & active-speaker timeline mapping
+├── participant_activity_service.py   # Canonical meeting ID resolution & deduplicated UTC event store
+├── participant_device_service.py     # Confidence-scored device classifier & experimental video-tile aspect-ratio estimator
+├── participant_analytics_service.py  # Attendance, mic/cam/screenshare durations, speaking stats & coverage %
+├── meeting_bot_service.py            # MeetingBotProvider boundary (Recall.ai & self-hosted Vexa)
+├── recall_integration_service.py     # Svix HMAC-SHA256 verification, Recall transcript/event ingestion & artifact sync
+├── meeting_summary_service.py        # Map-reduce Gemini meeting summary with citation validation
+├── action_item_service.py            # Gemini action item extraction with segment citation verification
+├── reliability.py                    # Structured JSON logging, 429/5xx exponential backoff, citation validators
+├── chrome-extension/                 # Unpacked MV3 extension (inpage.js MAIN-world + content.js)
+├── docs/                             # AUDIT.md & DECISIONS.md
+├── eval/                             # WER & speaker attribution benchmark harness
+├── tests/                            # Automated unittest/CI test suite
+└── frontend/                         # Next.js 15 + React 19 + TypeScript + Tailwind + GSAP + Motion
 ```
 
-## Security Model
+## Security & Privacy Model
 
-- **Authentication vs. Authorization:** Google OAuth verifies identity (`openid`, `email`, `profile`) and read-only API access (`calendar.readonly`, `meetings.space.readonly`). Roles (`admin`, `manager`, `employee`) are managed independently in MongoDB.
-- **No self-assigned roles or auto-Admin:** New Google users land on `/onboarding` (`pending_role_assignment`) until an Admin invites/assigns them.
-- **Backend-enforced RBAC:** All `/users`, `/organizations`, `/teams`, `/dashboard/*`, and `/meetings/*` endpoints enforce session identity, role permissions, organization isolation, and team access on the backend.
-- **Per-user Google tokens:** Tokens are stored separately under `tokens/` (git-ignored) and never exposed to the browser. An Admin only sees meetings from managers who have connected their own Google accounts.
-- **No dummy data:** Empty schedules, unconnected Google accounts, and unmatched conferences always display honest empty/status states.
+- **Authentication vs. Authorization:** Google OAuth verifies identity (`openid`, `email`, `profile`) and read-only Calendar/Meet scopes. Roles (`admin`, `manager`, `employee`) are enforced independently in MongoDB via `rbac.authorize_meeting_access()`.
+- **Strict Role Isolation:**
+  - **Admin:** Organization-wide visibility, team/user management, ingest reconciliation, `/admin/health`, and meeting data deletion.
+  - **Manager:** Assigned teams and team members' meetings only.
+  - **Employee:** Only meetings they personally attended, initiated, or owned (non-attendee teammates are blocked with HTTP `403`).
+- **No Fabricated Data:** Uncaptured remote mic/camera states remain `Not Available`, unverified remote devices remain `Unknown` (experimental visual aspect-ratio guesses are labeled `(Estimated)` separately), and no mock data is returned.
+- **Secret Protection:** `.env`, `credentials.json`, `token.json`, `tokens/`, `models/`, and audio files are excluded via `.gitignore`.
 
 ## Setup & Running Locally
 
 ### 1. Google Cloud Console
 
-Enable both APIs in your Google Cloud project:
-- **Google Calendar API**
-- **Google Meet REST API**
-
-Download your OAuth 2.0 **Web application** credentials to `d:\SYNTRA\syntra-poc\credentials.json` with redirect URI:
+Enable **Google Calendar API** and **Google Meet REST API** in your Google Cloud project, and download your OAuth 2.0 **Web application** credentials to `d:\SYNTRA\syntra-poc\credentials.json` with redirect URI:
 ```text
 http://localhost:8000/auth/google/callback
 ```
@@ -69,6 +71,15 @@ GOOGLE_REDIRECT_URI=http://localhost:8000/auth/google/callback
 FRONTEND_URL=http://localhost:3000
 MONGODB_URI=<your-mongodb-local-or-atlas-uri>
 MONGODB_DB_NAME=syntra
+GEMINI_API_KEY=<your-gemini-api-key>
+
+# Optional: Recall.ai / Meeting BaaS / Self-hosted Vexa
+# MEETING_BOT_PROVIDER=recall
+# RECALL_API_KEY=
+# RECALL_REGION=us-west-2
+# RECALL_WEBHOOK_URL=https://<public-host>/webhooks/recall
+# RECALL_WEBHOOK_SECRET=whsec_...
+# MEETING_BAAS_WEBHOOK_SECRET=
 ```
 
 ### 3. Bootstrap Organization & First Admin (One-Time)
@@ -77,31 +88,39 @@ MONGODB_DB_NAME=syntra
 .\venv\Scripts\python.exe bootstrap_admin.py --org "Your Company" --email "admin@company.com" --name "Admin Name"
 ```
 
-### 4. Start the FastAPI Backend
+### 4. Start Backend & Frontend
 
 ```powershell
+# Terminal 1 — FastAPI Backend
 uvicorn main:app --reload --port 8000
-```
 
-Swagger UI: `http://localhost:8000/docs`
-
-### 5. Start the Next.js Frontend
-
-```powershell
+# Terminal 2 — Next.js Frontend
 cd d:\SYNTRA\syntra-poc\frontend
 npm install
 npm run dev
 ```
 
-Open `http://localhost:3000`.
-*(Optionally copy `frontend/.env.example` to `frontend/.env.local` if your backend runs on a different URL.)*
+- Frontend: `http://localhost:3000`
+- Swagger UI: `http://localhost:8000/docs`
+- Chrome Extension: Load `d:\SYNTRA\syntra-poc\chrome-extension` as an unpacked extension in `chrome://extensions`.
+
+## Verification
+
+```powershell
+# Backend CI & intelligence test suite (mocked DB/APIs)
+cd d:\SYNTRA\syntra-poc
+.\venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# Frontend typecheck & production build
+cd d:\SYNTRA\syntra-poc\frontend
+npx tsc --noEmit
+npm run build
+```
 
 ## Key API Routes
 
 - **Core & OAuth:** `GET /`, `GET /auth/google/login`, `GET /auth/google/callback`, `GET /auth/me`, `POST /auth/logout`
-- **Google Integrations:** `GET /calendar/events`, `GET /meet/conferences`, `GET /meet/conferences/{id}/participants`, `GET /meet/conferences/{id}/participants/{pid}/sessions`, `GET /meet/conferences/{id}/report`
-- **Organization & RBAC:** `GET /organizations/me`, `POST /organizations`, `GET /users`, `GET /users/me`, `GET /users/me/permissions`, `GET /users/{id}`, `POST /users/invite`, `PATCH /users/{id}/role`
-- **Teams & Assignments:** `GET/POST /teams`, `GET /teams/{id}`, `POST/DELETE /teams/{id}/managers`, `POST/DELETE /teams/{id}/employees`, `POST/DELETE /teams/{id}/meetings`
-- **Dashboards & Reports:** `GET /dashboard/admin`, `GET /dashboard/manager`, `GET /dashboard/employee`, `GET /meetings/{id}/report`
-
-> **Production Note:** Legacy single-user `token.json` fallback remains only when `/calendar/events` or `/meet/*` is called without a session cookie for local Swagger compatibility. Remove or disable it in multi-user production deployments.
+- **Google Integrations (Authenticated):** `GET /calendar/events`, `GET /meet/conferences`, `GET /meet/conferences/{id}/participants`, `GET /meet/conferences/{id}/participants/{pid}/sessions`, `GET /meet/conferences/{id}/report`
+- **Dashboards & Enterprise RBAC:** `GET /dashboard/admin`, `GET /dashboard/manager`, `GET /dashboard/employee`, `GET /meetings/{id}/report`, `/organizations/*`, `/users/*`, `/teams/*`
+- **Transcription & AI Intelligence:** `POST /meetings/{id}/transcription/start`, `POST /meetings/{id}/transcription/stop`, `WS /ws/meetings/{id}/transcription`, `GET /meetings/{id}/transcript`, `PATCH /meetings/{id}/speakers/{speaker_id}`, `POST /meetings/{id}/speakers/auto-map`, `GET /meetings/{id}/summary`, `GET/PATCH /meetings/{id}/action-items`
+- **Analytics, Webhooks & Admin Ops:** `POST /meetings/{id}/analytics/events`, `POST /meetings/{id}/analytics/video-device-observation`, `GET /meetings/{id}/analytics/participants`, `POST /webhooks/recall`, `POST /webhooks/meeting-baas`, `GET /admin/health`, `POST /admin/ingest/reconcile`, `DELETE /admin/meetings/{id}/data`

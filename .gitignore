@@ -11,3 +11,10 @@ frontend/.env.local
 frontend/out/
 frontend/*.tsbuildinfo
 .npm-cache/
+models/
+*.pcm
+*.wav
+*.mp3
+*.webm
+*.ogg
+*.m4a

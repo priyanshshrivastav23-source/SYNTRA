@@ -4,26 +4,35 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import {
   CalendarDays,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   Home,
   Inbox,
+  Mail,
   Settings,
   Shield,
   UserCheck,
   Users,
   X,
 } from "lucide-react";
-import { api, getGoogleLoginUrl, roleHomePath } from "@/lib/api";
+import { api, getGmailConnectUrl, getGoogleLoginUrl, roleHomePath } from "@/lib/api";
 import type {
   AccessRequestItem,
   AdminDashboardData,
   InvitationItem,
+  InvitationTemplate,
+  InvitationTemplateId,
   Role,
+  TeamOverviewItem,
 } from "@/lib/types";
 import { ActivityRing } from "@/components/ActivityRing";
 import { DashboardShell, type NavItem } from "@/components/DashboardShell";
+import { EmailChipInput } from "@/components/EmailChipInput";
 import { MeetingListCard } from "@/components/MeetingListCard";
+import { TeamDetailModal } from "@/components/TeamDetailModal";
+import { WorkspaceSkeleton } from "@/components/WorkspaceSkeleton";
 
 function formatShortDate(iso: string | null): string {
   if (!iso) return "—";
@@ -54,10 +63,30 @@ export default function AdminDashboardPage() {
   const [notice, setNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [health, setHealth] = useState<{
+    status: "healthy" | "degraded";
+    failed_ingest_count: number;
+    failed_summary_count: number;
+    failed_ingest_jobs: Array<{ job_id?: string; meeting_id?: string; error?: string; updated_at?: string }>;
+    failed_summaries: Array<{ meeting_id?: string; error?: string; generated_at?: string; model?: string }>;
+  } | null>(null);
+  const [reconciling, setReconciling] = useState(false);
 
   // Forms
   const [newTeamName, setNewTeamName] = useState("");
   const [newTeamDesc, setNewTeamDesc] = useState("");
+  const [newTeamManagerId, setNewTeamManagerId] = useState("");
+  const [newTeamSpocId, setNewTeamSpocId] = useState("");
+  const [newTeamSpocDesignation, setNewTeamSpocDesignation] = useState("");
+  const [newTeamEmails, setNewTeamEmails] = useState<string[]>([]);
+  const [invalidEmailCount, setInvalidEmailCount] = useState(0);
+  const [teamSummaries, setTeamSummaries] = useState<TeamOverviewItem[]>([]);
+  const [openTeamId, setOpenTeamId] = useState<string | null>(null);
+  const [templates, setTemplates] = useState<InvitationTemplate[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<InvitationTemplateId>("professional");
+  const [showTemplatePreview, setShowTemplatePreview] = useState(false);
+  const [creatingTeam, setCreatingTeam] = useState(false);
+  const [inviteSummary, setInviteSummary] = useState<InvitationItem[]>([]);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteName, setInviteName] = useState("");
   const [inviteRole, setInviteRole] = useState<Role>("employee");
@@ -83,15 +112,21 @@ export default function AdminDashboardPage() {
     status?: string;
     date?: string;
   }) {
-    const [dash, reqsRes, invsRes] = await Promise.all([
+    const [dash, reqsRes, invsRes, tplRes, sumRes, healthRes] = await Promise.all([
       api.getAdminDashboard(filters),
       api.listAccessRequests(),
-      api.listInvitations(),
+      api.listTeamInvitations(),
+      api.listInvitationTemplates().catch(() => ({ templates: [] as InvitationTemplate[] })),
+      api.listTeamSummaries().catch(() => ({ teams: [] as TeamOverviewItem[] })),
+      api.getAdminHealth().catch(() => null),
     ]);
     setData(dash);
     setOrgName(dash.organization?.organization_name || "");
     setAccessRequests(reqsRes.access_requests);
     setInvitations(invsRes.invitations);
+    if (tplRes.templates.length > 0) setTemplates(tplRes.templates);
+    setTeamSummaries(sumRes.teams);
+    if (healthRes) setHealth(healthRes);
   }
 
   useEffect(() => {
@@ -121,6 +156,21 @@ export default function AdminDashboardPage() {
     };
   }, [router]);
 
+  // Keep invitation acceptance statuses & member counts synced automatically.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && data) {
+        Promise.all([api.listTeamSummaries(), api.listTeamInvitations()])
+          .then(([sumRes, invsRes]) => {
+            setTeamSummaries(sumRes.teams);
+            setInvitations(invsRes.invitations);
+          })
+          .catch(() => {});
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [data]);
+
   function openRequestDetail(req: AccessRequestItem) {
     setSelectedReq(req);
     setReviewRole(req.requested_role);
@@ -139,15 +189,80 @@ export default function AdminDashboardPage() {
 
   async function handleCreateTeam(e: React.FormEvent) {
     e.preventDefault();
-    if (!newTeamName.trim()) return;
+    if (!newTeamName.trim() || invalidEmailCount > 0) return;
+    setCreatingTeam(true);
+    setInviteSummary([]);
     try {
-      await api.createTeam(newTeamName.trim(), newTeamDesc.trim());
+      const res = await api.createTeamWithInvites({
+        team_name: newTeamName.trim(),
+        description: newTeamDesc.trim(),
+        reporting_manager_id: newTeamManagerId || null,
+        manager_id: newTeamManagerId || null,
+        spoc_id: newTeamSpocId || null,
+        spoc_designation: newTeamSpocDesignation.trim(),
+        employee_emails: newTeamEmails,
+        template_id: selectedTemplateId,
+      });
       setNewTeamName("");
       setNewTeamDesc("");
-      setNotice({ kind: "info", text: "Team created." });
+      setNewTeamManagerId("");
+      setNewTeamSpocId("");
+      setNewTeamSpocDesignation("");
+      setNewTeamEmails([]);
+      setInvalidEmailCount(0);
+      setInviteSummary(res.invitations);
+      setOpenTeamId(res.team.team_id);
+
+      if (newTeamEmails.length === 0) {
+        setNotice({ kind: "info", text: `Team "${res.team.team_name}" created.` });
+      } else if (res.emails_sent_count === res.invitations.length && res.emails_sent_count > 0) {
+        setNotice({
+          kind: "info",
+          text: `Team "${res.team.team_name}" created & ${res.emails_sent_count} personalized invitation email(s) sent via Gmail.`,
+        });
+      } else {
+        const parts = [`${res.emails_sent_count} sent`];
+        if (res.emails_failed_count > 0) parts.push(`${res.emails_failed_count} failed`);
+        if (res.emails_pending_gmail_count > 0) parts.push(`${res.emails_pending_gmail_count} need Gmail permission`);
+        if (res.emails_skipped_count > 0) parts.push(`${res.emails_skipped_count} skipped`);
+        setNotice({
+          kind: res.emails_sent_count > 0 ? "info" : "error",
+          text: `Team "${res.team.team_name}" created (${parts.join(", ")}). See per-recipient status below.`,
+        });
+      }
       await loadDashboard();
     } catch (err) {
       setNotice({ kind: "error", text: err instanceof Error ? err.message : "Failed to create team." });
+    } finally {
+      setCreatingTeam(false);
+    }
+  }
+
+  async function handleResendTeamInvite(invitationId: string) {
+    try {
+      const res = await api.resendTeamInvitation(invitationId, selectedTemplateId);
+      if (res.invitation.email_sent) {
+        setNotice({ kind: "info", text: `Resent invitation to ${res.invitation.email}.` });
+      } else {
+        setNotice({
+          kind: "error",
+          text: res.invitation.email_error || "Could not send email. Connect Gmail send permission first.",
+        });
+        setInviteSummary([res.invitation]);
+      }
+      await loadDashboard();
+    } catch (err) {
+      setNotice({ kind: "error", text: err instanceof Error ? err.message : "Resend failed." });
+    }
+  }
+
+  async function handleRevokeTeamInvite(invitationId: string) {
+    try {
+      await api.revokeTeamInvitation(invitationId);
+      setNotice({ kind: "info", text: "Invitation revoked." });
+      await loadDashboard();
+    } catch (err) {
+      setNotice({ kind: "error", text: err instanceof Error ? err.message : "Failed to revoke invitation." });
     }
   }
 
@@ -280,11 +395,7 @@ export default function AdminDashboardPage() {
   }
 
   if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F5F6F8] text-sm text-slate-500">
-        Loading admin workspace…
-      </div>
-    );
+    return <WorkspaceSkeleton label="Loading admin workspace" />;
   }
 
   if (error || !data) {
@@ -410,6 +521,68 @@ export default function AdminDashboardPage() {
                 ]}
               />
             </div>
+          </div>
+
+          <div className="syntra-card p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Ingest &amp; AI Pipeline Health
+                </h2>
+                <span
+                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                    health?.status === "degraded"
+                      ? "bg-red-50 text-red-700"
+                      : "bg-emerald-50 text-emerald-700"
+                  }`}
+                >
+                  {health?.status === "degraded" ? "Degraded" : "Healthy"}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={reconciling}
+                onClick={async () => {
+                  setReconciling(true);
+                  try {
+                    const res = await api.reconcileIngest();
+                    setNotice({
+                      kind: "info",
+                      text: `Reconciled ${res.checked} meeting(s): ${res.synced} synced, ${res.failed} failed.`,
+                    });
+                    await loadDashboard();
+                  } catch (err) {
+                    setNotice({
+                      kind: "error",
+                      text: err instanceof Error ? err.message : "Reconciliation failed.",
+                    });
+                  } finally {
+                    setReconciling(false);
+                  }
+                }}
+                className="h-7 px-3 rounded-lg border border-slate-200 hover:bg-slate-50 text-[11px] font-medium text-slate-700 disabled:opacity-50"
+              >
+                {reconciling ? "Reconciling…" : "Run Reconciliation"}
+              </button>
+            </div>
+            {health && (health.failed_ingest_count > 0 || health.failed_summary_count > 0) ? (
+              <div className="space-y-2 text-xs">
+                {health.failed_ingest_jobs.map((j, idx) => (
+                  <div key={j.job_id || idx} className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-red-700">
+                    Ingest failed for <strong>{j.meeting_id || "unknown"}</strong>: {j.error || "Unknown error"}
+                  </div>
+                ))}
+                {health.failed_summaries.map((s, idx) => (
+                  <div key={`${s.meeting_id}-${idx}`} className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-amber-800">
+                    Summary failed for <strong>{s.meeting_id || "unknown"}</strong>: {s.error || "Unknown error"}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">
+                No failed background ingest or AI summary jobs recorded.
+              </p>
+            )}
           </div>
 
           <div className="syntra-card p-5">
@@ -649,48 +822,90 @@ export default function AdminDashboardPage() {
                       className="py-3 flex flex-wrap items-center justify-between gap-3"
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono text-sm font-semibold text-slate-900">
-                            {inv.code}
+                            {inv.code || inv.code_hint || inv.email || inv.invitation_id}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(inv.code);
-                              setNotice({ kind: "info", text: `Copied ${inv.code}` });
-                            }}
-                            className="text-slate-400 hover:text-slate-700"
-                            aria-label="Copy invite code"
-                          >
-                            <Copy className="w-3.5 h-3.5" />
-                          </button>
+                          {inv.code && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(inv.code || "");
+                                setNotice({ kind: "info", text: `Copied ${inv.code}` });
+                              }}
+                              className="text-slate-400 hover:text-slate-700"
+                              aria-label="Copy invite code"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
                             {inv.role}
                           </span>
+                          {inv.template_id && (
+                            <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-50 border border-slate-200 text-slate-600 capitalize">
+                              {inv.template_id.replace("_", " ")}
+                            </span>
+                          )}
                           <span
                             className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full ${
-                              inv.status === "active"
+                              inv.status === "accepted"
                                 ? "bg-emerald-50 text-emerald-700"
+                                : inv.status === "pending" || inv.status === "active"
+                                ? "bg-blue-50 text-blue-700"
+                                : inv.status === "expired"
+                                ? "bg-amber-50 text-amber-700"
                                 : "bg-slate-100 text-slate-500"
                             }`}
                           >
                             {inv.status}
                           </span>
+                          {inv.email_status && (
+                            <span
+                              className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
+                                inv.email_status === "sent"
+                                  ? "bg-emerald-50 text-emerald-700"
+                                  : "bg-amber-50 text-amber-700"
+                              }`}
+                            >
+                              Email: {inv.email_status.replace(/_/g, " ")}
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
-                          Uses: {inv.used_count}/{inv.max_uses}
-                          {inv.email ? ` · ${inv.email}` : ""}
+                          {inv.team_name ? `Team: ${inv.team_name} · ` : ""}
+                          {inv.manager_name ? `Manager: ${inv.manager_name} · ` : ""}
+                          {inv.email ? `${inv.email}` : `Uses: ${inv.used_count}/${inv.max_uses}`}
+                          {inv.delivery_attempts ? ` · Attempts: ${inv.delivery_attempts}` : ""}
                         </div>
+                        {inv.email_error && inv.email_status !== "sent" && (
+                          <div className="text-[11px] text-amber-700 mt-0.5">{inv.email_error}</div>
+                        )}
                       </div>
-                      {inv.status === "active" && (
-                        <button
-                          type="button"
-                          onClick={() => handleRevokeInviteCode(inv.invitation_id)}
-                          className="h-8 px-3 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium"
-                        >
-                          Revoke
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {!inv.code && inv.status !== "accepted" && (
+                          <button
+                            type="button"
+                            onClick={() => handleResendTeamInvite(inv.invitation_id)}
+                            className="h-8 px-3 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-medium"
+                          >
+                            Resend
+                          </button>
+                        )}
+                        {(inv.status === "active" || inv.status === "pending") && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              inv.code
+                                ? handleRevokeInviteCode(inv.invitation_id)
+                                : handleRevokeTeamInvite(inv.invitation_id)
+                            }
+                            className="h-8 px-3 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium"
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -703,142 +918,373 @@ export default function AdminDashboardPage() {
       {/* TEAMS */}
       {section === "teams" && (
         <div className="space-y-6">
-          <form onSubmit={handleCreateTeam} className="syntra-card p-6 grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+          {!data.user.google_connection?.has_gmail_send_scope && (
+            <div className="rounded-2xl bg-amber-50 border border-amber-200 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-amber-900">
+                <strong>Gmail sending permission not connected.</strong> Connect Gmail API permission on your Admin account to automatically email team invitations.
+              </div>
+              <a
+                href={getGmailConnectUrl("/dashboard/admin")}
+                className="h-9 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center"
+              >
+                Connect Gmail to Send Invites
+              </a>
+            </div>
+          )}
+
+          <form onSubmit={handleCreateTeam} className="syntra-card p-6 space-y-4">
             <div>
-              <label className="text-xs font-medium text-slate-600">Team Name</label>
-              <input
-                type="text"
-                value={newTeamName}
-                onChange={(e) => setNewTeamName(e.target.value)}
-                placeholder="e.g. Platform Engineering"
-                className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
-                required
-              />
+              <h2 className="text-base font-semibold text-slate-900">Create New Team</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Assign an existing Manager and add employee email addresses to send secure single-use invitations.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div>
+                <label className="text-xs font-medium text-slate-600">Team Name *</label>
+                <input
+                  type="text"
+                  value={newTeamName}
+                  onChange={(e) => setNewTeamName(e.target.value)}
+                  placeholder="e.g. Backend Development"
+                  className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                  required
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600">Description (optional)</label>
+                <input
+                  type="text"
+                  value={newTeamDesc}
+                  onChange={(e) => setNewTeamDesc(e.target.value)}
+                  placeholder="Core API and services"
+                  className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600">Reporting Manager</label>
+                <select
+                  value={newTeamManagerId}
+                  onChange={(e) => setNewTeamManagerId(e.target.value)}
+                  className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                >
+                  <option value="">
+                    {data.managers.length === 0 ? "No onboarded managers yet" : "Select Reporting Manager…"}
+                  </option>
+                  {data.managers.map((m) => (
+                    <option key={m.user_id} value={m.user_id}>
+                      {m.name} ({m.google_email})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-medium text-slate-600">
+                  SPOC (Single Point of Contact, optional)
+                </label>
+                <select
+                  value={newTeamSpocId}
+                  onChange={(e) => setNewTeamSpocId(e.target.value)}
+                  className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                >
+                  <option value="">No SPOC assigned</option>
+                  {[...data.managers, ...data.employees].map((u) => (
+                    <option key={u.user_id} value={u.user_id}>
+                      {u.name} ({u.role})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600">
+                  SPOC Designation (optional)
+                </label>
+                <input
+                  type="text"
+                  value={newTeamSpocDesignation}
+                  onChange={(e) => setNewTeamSpocDesignation(e.target.value)}
+                  placeholder="e.g. Tech Lead"
+                  className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
             </div>
             <div>
-              <label className="text-xs font-medium text-slate-600">Description</label>
-              <input
-                type="text"
-                value={newTeamDesc}
-                onChange={(e) => setNewTeamDesc(e.target.value)}
-                placeholder="Optional description"
-                className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm"
+              <label className="text-xs font-medium text-slate-600 block mb-1">
+                Add Employee Email Addresses
+              </label>
+              <EmailChipInput
+                emails={newTeamEmails}
+                onChange={setNewTeamEmails}
+                onInvalidCountChange={setInvalidEmailCount}
               />
             </div>
-            <button
-              type="submit"
-              className="h-10 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
-            >
-              Create Team
-            </button>
+
+            {templates.length > 0 && (
+              <div className="space-y-3 pt-1">
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <div className="min-w-[260px] flex-1 max-w-md">
+                    <label className="text-xs font-medium text-slate-600 flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-slate-400" />
+                      Invitation Email Template
+                    </label>
+                    <select
+                      value={selectedTemplateId}
+                      onChange={(e) => setSelectedTemplateId(e.target.value as InvitationTemplateId)}
+                      className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 text-sm bg-white"
+                    >
+                      {templates.map((tpl) => (
+                        <option key={tpl.id} value={tpl.id}>
+                          {tpl.label} — {tpl.description}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowTemplatePreview((prev) => !prev)}
+                    className="h-10 px-3.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5"
+                  >
+                    {showTemplatePreview ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    {showTemplatePreview ? "Hide preview" : "Preview email"}
+                  </button>
+                </div>
+
+                {showTemplatePreview && (() => {
+                  const tpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
+                  const previewManager =
+                    data.managers.find((m) => m.user_id === newTeamManagerId)?.name ||
+                    "Assigned Manager";
+                  const previewTeam = newTeamName.trim() || "Your Team";
+                  const previewOrg = data.organization?.organization_name || "Your Organization";
+                  const previewAdmin = data.user.name || data.user.google_email;
+                  const previewRecipient = newTeamEmails[0] || "employee@company.com";
+                  const expiry = new Intl.DateTimeFormat("en-IN", {
+                    day: "numeric",
+                    month: "short",
+                    year: "numeric",
+                    hour: "numeric",
+                    minute: "2-digit",
+                    timeZone: "Asia/Kolkata",
+                  }).format(new Date(Date.now() + 7 * 86400000)) + " IST";
+                  const apply = (s: string) =>
+                    s
+                      .replaceAll("{greeting}", tpl.greeting_generic)
+                      .replaceAll("{employee_name}", "there")
+                      .replaceAll("{team_name}", previewTeam)
+                      .replaceAll("{organization_name}", previewOrg)
+                      .replaceAll("{manager_name}", previewManager)
+                      .replaceAll("{admin_name}", previewAdmin)
+                      .replaceAll("{invitation_code}", "SYN-XXXX-XXXX")
+                      .replaceAll("{expiry_date}", expiry)
+                      .replaceAll("{recipient_email}", previewRecipient);
+                  return (
+                    <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-4 text-xs space-y-2">
+                      <div className="text-slate-500">
+                        <strong className="text-slate-800">To:</strong> {previewRecipient}{" "}
+                        <span className="text-slate-400">(sent individually to each recipient)</span>
+                      </div>
+                      <div className="text-slate-500">
+                        <strong className="text-slate-800">Subject:</strong> {apply(tpl.subject)}
+                      </div>
+                      <pre className="whitespace-pre-wrap font-sans text-slate-700 leading-relaxed pt-2 border-t border-slate-200/80">
+                        {apply(tpl.body)}
+                      </pre>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+
+            {(() => {
+              const createDisabled = creatingTeam || !newTeamName.trim() || invalidEmailCount > 0;
+              const disabledReason = !newTeamName.trim()
+                ? "Enter a team name first."
+                : invalidEmailCount > 0
+                ? "Remove invalid email chip(s) before creating the team."
+                : undefined;
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-amber-700 font-medium">
+                    {invalidEmailCount > 0 ? disabledReason : ""}
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={createDisabled}
+                    title={disabledReason}
+                    className="h-10 px-6 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold"
+                  >
+                    {creatingTeam
+                      ? "Creating & sending…"
+                      : newTeamEmails.length > 0
+                      ? `Create Team & Send ${newTeamEmails.length} Invitation${newTeamEmails.length === 1 ? "" : "s"}`
+                      : "Create Team"}
+                  </button>
+                </div>
+              );
+            })()}
           </form>
 
-          {data.teams.length === 0 ? (
-            <div className="syntra-card p-10 text-center text-sm text-slate-500">
-              No teams created yet.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {data.teams.map((team) => (
-                <div key={team.team_id} className="syntra-card p-5 space-y-4">
-                  <div>
-                    <div className="text-base font-semibold text-slate-900">{team.team_name}</div>
-                    {team.description && <div className="text-xs text-slate-500 mt-0.5">{team.description}</div>}
-                  </div>
-
-                  <div>
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
-                      Managers ({team.manager_ids.length})
-                    </div>
-                    <div className="flex flex-wrap gap-2 mb-2">
-                      {team.manager_ids.map((mid) => {
-                        const m = data.managers.find((u) => u.user_id === mid);
-                        return (
-                          <span
-                            key={mid}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 text-xs"
-                          >
-                            {m?.name || mid}
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveMember(team.team_id, mid, "manager")}
-                              className="text-amber-600 hover:text-red-600"
-                            >
-                              ×
-                            </button>
-                          </span>
-                        );
-                      })}
-                    </div>
-                    {data.managers.length > 0 && (
-                      <select
-                        defaultValue=""
-                        onChange={(e) => {
-                          if (e.target.value) handleAssignMember(team.team_id, e.target.value, "manager");
-                          e.target.value = "";
-                        }}
-                        className="h-8 px-2.5 rounded-lg border border-slate-200 text-xs bg-white"
+          {inviteSummary.length > 0 && (
+            <div className="syntra-card p-5 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-900">
+                  Invitation delivery summary
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setInviteSummary([])}
+                  className="text-[11px] text-slate-400 hover:text-slate-700"
+                >
+                  Dismiss
+                </button>
+              </div>
+              {inviteSummary.map((item, idx) => (
+                <div
+                  key={item.invitation_id || `${item.email}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 text-xs bg-slate-50 border border-slate-200/80 rounded-lg px-3 py-2"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-slate-900">{item.email}</span>
+                      <span
+                        className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full ${
+                          item.email_sent
+                            ? "bg-emerald-50 text-emerald-700"
+                            : item.status === "already_member"
+                            ? "bg-blue-50 text-blue-700"
+                            : "bg-amber-50 text-amber-700"
+                        }`}
                       >
-                        <option value="">+ Assign manager…</option>
-                        {data.managers
-                          .filter((m) => !team.manager_ids.includes(m.user_id))
-                          .map((m) => (
-                            <option key={m.user_id} value={m.user_id}>
-                              {m.name} ({m.google_email})
-                            </option>
-                          ))}
-                      </select>
+                        {item.email_sent
+                          ? "Sent via Gmail"
+                          : item.status === "already_member"
+                          ? "Already member"
+                          : item.status === "skipped"
+                          ? "Skipped"
+                          : item.needs_gmail_consent
+                          ? "Needs Gmail consent"
+                          : "Delivery failed"}
+                      </span>
+                      {item.code_hint && (
+                        <span className="font-mono text-[10px] text-slate-500">{item.code_hint}</span>
+                      )}
+                    </div>
+                    {(item.email_error || item.reason) && !item.email_sent && (
+                      <div className="text-[11px] text-slate-500">{item.email_error || item.reason}</div>
                     )}
                   </div>
-
-                  <div>
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
-                      Employees ({team.employee_ids.length})
-                    </div>
-                    <div className="flex flex-wrap gap-2 mb-2">
-                      {team.employee_ids.map((eid) => {
-                        const emp = data.employees.find((u) => u.user_id === eid);
-                        return (
-                          <span
-                            key={eid}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-50 text-cyan-800 text-xs"
-                          >
-                            {emp?.name || eid}
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveMember(team.team_id, eid, "employee")}
-                              className="text-cyan-600 hover:text-red-600"
-                            >
-                              ×
-                            </button>
-                          </span>
-                        );
-                      })}
-                    </div>
-                    {data.employees.length > 0 && (
-                      <select
-                        defaultValue=""
-                        onChange={(e) => {
-                          if (e.target.value) handleAssignMember(team.team_id, e.target.value, "employee");
-                          e.target.value = "";
+                  <div className="flex items-center gap-2">
+                    {item.manual_invite_code && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(item.manual_invite_code || "");
+                          setNotice({ kind: "info", text: `Copied one-time code for ${item.email}` });
                         }}
-                        className="h-8 px-2.5 rounded-lg border border-slate-200 text-xs bg-white"
+                        className="text-blue-600 font-semibold hover:underline"
                       >
-                        <option value="">+ Assign employee…</option>
-                        {data.employees
-                          .filter((emp) => !team.employee_ids.includes(emp.user_id))
-                          .map((emp) => (
-                            <option key={emp.user_id} value={emp.user_id}>
-                              {emp.name} ({emp.google_email})
-                            </option>
-                          ))}
-                      </select>
+                        Copy code ({item.manual_invite_code})
+                      </button>
+                    )}
+                    {item.invitation_id && !item.email_sent && item.status !== "already_member" && item.status !== "skipped" && (
+                      <button
+                        type="button"
+                        onClick={() => handleResendTeamInvite(item.invitation_id)}
+                        className="text-slate-700 font-semibold hover:underline"
+                      >
+                        Retry
+                      </button>
                     )}
                   </div>
                 </div>
               ))}
             </div>
           )}
+
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 mb-3">Team Summary</h2>
+            {teamSummaries.length === 0 ? (
+              <div className="syntra-card p-10 text-center text-sm text-slate-500">
+                No teams created yet.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {teamSummaries.map((team) => {
+                  const stats = team.invitation_stats;
+                  const accepted = stats?.accepted_count ?? team.active_members_count ?? 0;
+                  const pending = stats?.pending_count ?? 0;
+                  const tracked = stats?.active_tracked_total ?? accepted;
+                  const pct = tracked > 0 ? Math.min(100, Math.round((accepted / tracked) * 100)) : 0;
+                  return (
+                    <button
+                      key={team.team_id}
+                      type="button"
+                      onClick={() => setOpenTeamId(team.team_id)}
+                      className="syntra-card p-5 text-left hover:border-blue-300 hover:shadow-md transition-all flex flex-col justify-between gap-4"
+                    >
+                      <div>
+                        <div className="flex items-start justify-between gap-2">
+                          <h3 className="text-base font-semibold text-slate-900 leading-snug">
+                            {team.team_name}
+                          </h3>
+                          <span
+                            className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full shrink-0 ${
+                              stats?.is_fully_onboarded
+                                ? "bg-emerald-50 text-emerald-700"
+                                : "bg-blue-50 text-blue-700"
+                            }`}
+                          >
+                            {stats?.is_fully_onboarded ? "Onboarded" : "Active"}
+                          </span>
+                        </div>
+                        <div className="mt-2.5 text-xs text-slate-600 space-y-1">
+                          <div>
+                            <strong className="text-slate-800">Reporting Manager:</strong>{" "}
+                            {team.reporting_manager?.name || "Unassigned"}
+                          </div>
+                          <div>
+                            <strong className="text-slate-800">SPOC:</strong>{" "}
+                            {team.spoc?.name || "Not assigned"}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2.5">
+                        <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-100 text-center">
+                          <div>
+                            <div className="text-sm font-semibold text-slate-900 tabular-nums">
+                              {stats?.active_tracked_total ?? team.employees.length}
+                            </div>
+                            <div className="text-[10px] text-slate-400">Employees</div>
+                          </div>
+                          <div>
+                            <div className="text-sm font-semibold text-emerald-700 tabular-nums">
+                              {accepted}
+                            </div>
+                            <div className="text-[10px] text-slate-400">Accepted</div>
+                          </div>
+                          <div>
+                            <div className="text-sm font-semibold text-amber-700 tabular-nums">
+                              {pending}
+                            </div>
+                            <div className="text-[10px] text-slate-400">Pending</div>
+                          </div>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-blue-600 transition-all duration-500"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1231,6 +1677,22 @@ export default function AdminDashboardPage() {
           </div>
         </div>
       )}
+      {openTeamId && (() => {
+        const activeTeam = teamSummaries.find((t) => t.team_id === openTeamId);
+        return activeTeam ? (
+          <TeamDetailModal
+            team={activeTeam}
+            isAdmin
+            managers={data.managers}
+            allOrgUsers={[...data.managers, ...data.employees]}
+            onClose={() => setOpenTeamId(null)}
+            onUpdated={async (msg) => {
+              if (msg) setNotice({ kind: "info", text: msg });
+              await loadDashboard();
+            }}
+          />
+        ) : null;
+      })()}
     </DashboardShell>
   );
 }

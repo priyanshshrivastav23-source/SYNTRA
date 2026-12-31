@@ -12,14 +12,18 @@ import {
   Video,
 } from "lucide-react";
 import { api, getGoogleLoginUrl, roleHomePath } from "@/lib/api";
-import type { ManagerDashboardData, MeetingItem } from "@/lib/types";
+import type { ManagerDashboardData, MeetingItem, TeamOverviewItem } from "@/lib/types";
 import { ActivityRing } from "@/components/ActivityRing";
 import { DashboardShell, type NavItem } from "@/components/DashboardShell";
 import { MeetingListCard } from "@/components/MeetingListCard";
+import { TeamDetailModal } from "@/components/TeamDetailModal";
+import { WorkspaceSkeleton } from "@/components/WorkspaceSkeleton";
 
 export default function ManagerDashboardPage() {
   const router = useRouter();
   const [data, setData] = useState<ManagerDashboardData | null>(null);
+  const [teamSummaries, setTeamSummaries] = useState<TeamOverviewItem[]>([]);
+  const [openTeamId, setOpenTeamId] = useState<string | null>(null);
   const [section, setSection] = useState("overview");
   const [selectedTeamId, setSelectedTeamId] = useState<string>("all");
   const [search, setSearch] = useState("");
@@ -30,8 +34,12 @@ export default function ManagerDashboardPage() {
   const [error, setError] = useState<string | null>(null);
 
   async function refresh() {
-    const dash = await api.getManagerDashboard();
+    const [dash, sumRes] = await Promise.all([
+      api.getManagerDashboard(),
+      api.listTeamSummaries().catch(() => ({ teams: [] as TeamOverviewItem[] })),
+    ]);
     setData(dash);
+    setTeamSummaries(sumRes.teams);
     if (!targetTeamId && dash.teams.length > 0) {
       setTargetTeamId(dash.teams[0].team_id);
     }
@@ -51,9 +59,13 @@ export default function ManagerDashboardPage() {
           router.replace(roleHomePath(me.user.role));
           return;
         }
-        const dash = await api.getManagerDashboard();
+        const [dash, sumRes] = await Promise.all([
+          api.getManagerDashboard(),
+          api.listTeamSummaries().catch(() => ({ teams: [] as TeamOverviewItem[] })),
+        ]);
         if (!active) return;
         setData(dash);
+        setTeamSummaries(sumRes.teams);
         if (dash.teams.length > 0) {
           setTargetTeamId(dash.teams[0].team_id);
         }
@@ -68,6 +80,16 @@ export default function ManagerDashboardPage() {
       active = false;
     };
   }, [router]);
+
+  // Keep invitation status & member counts synchronized automatically every 30s.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && data) {
+        refresh().catch(() => {});
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [data]);
 
   async function handleAssignMeeting() {
     if (!assignModal || !targetTeamId) return;
@@ -94,11 +116,7 @@ export default function ManagerDashboardPage() {
   }, [search, selectedTeamId]);
 
   if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F5F6F8] text-sm text-slate-500">
-        Loading manager workspace…
-      </div>
-    );
+    return <WorkspaceSkeleton label="Loading manager workspace" />;
   }
 
   if (error || !data) {
@@ -232,23 +250,59 @@ export default function ManagerDashboardPage() {
       )}
 
       {section === "teams" && (
-        <div className="syntra-card p-6">
-          <h2 className="text-base font-semibold text-slate-900 mb-4">My Assigned Teams</h2>
-          {data.teams.length === 0 ? (
-            <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 py-10 text-center text-sm text-slate-500">
+        <div className="space-y-4">
+          <h2 className="text-base font-semibold text-slate-900">My Assigned Teams</h2>
+          {teamSummaries.length === 0 ? (
+            <div className="syntra-card p-10 text-center text-sm text-slate-500">
               No teams assigned yet.
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {data.teams.map((t) => (
-                <div key={t.team_id} className="rounded-xl border border-slate-200 p-5">
-                  <div className="text-base font-semibold text-slate-900">{t.team_name}</div>
-                  <p className="text-xs text-slate-500 mt-1">{t.description || "No description"}</p>
-                  <div className="mt-3 text-xs text-slate-600">
-                    {t.employee_ids.length} assigned employee(s)
-                  </div>
-                </div>
-              ))}
+              {teamSummaries.map((t) => {
+                const stats = t.invitation_stats;
+                return (
+                  <button
+                    key={t.team_id}
+                    type="button"
+                    onClick={() => setOpenTeamId(t.team_id)}
+                    className="syntra-card p-5 text-left hover:border-blue-300 transition-colors space-y-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-base font-semibold text-slate-900">{t.team_name}</div>
+                        <p className="text-xs text-slate-500 mt-0.5">{t.description || "No description"}</p>
+                      </div>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 shrink-0">
+                        Manage & Invite
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-600 space-y-0.5">
+                      <div>
+                        <strong className="text-slate-800">Reporting Manager:</strong>{" "}
+                        {t.reporting_manager?.name || "Unassigned"}
+                      </div>
+                      <div>
+                        <strong className="text-slate-800">SPOC:</strong>{" "}
+                        {t.spoc?.name || "Not assigned"}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 text-center pt-2 border-t border-slate-100 text-xs">
+                      <div>
+                        <div className="font-semibold text-slate-900 tabular-nums">{t.active_members_count ?? t.employees.length}</div>
+                        <div className="text-[10px] text-slate-400">Active</div>
+                      </div>
+                      <div>
+                        <div className="font-semibold text-emerald-700 tabular-nums">{stats?.accepted_count ?? 0}</div>
+                        <div className="text-[10px] text-slate-400">Accepted</div>
+                      </div>
+                      <div>
+                        <div className="font-semibold text-amber-700 tabular-nums">{stats?.pending_count ?? 0}</div>
+                        <div className="text-[10px] text-slate-400">Pending</div>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -327,6 +381,21 @@ export default function ManagerDashboardPage() {
           </a>
         </div>
       )}
+
+      {openTeamId && (() => {
+        const activeTeam = teamSummaries.find((t) => t.team_id === openTeamId);
+        return activeTeam ? (
+          <TeamDetailModal
+            team={activeTeam}
+            isAdmin={false}
+            onClose={() => setOpenTeamId(null)}
+            onUpdated={async (msg) => {
+              if (msg) setNotice(msg);
+              await refresh();
+            }}
+          />
+        ) : null;
+      })()}
 
       {/* Assign Meeting to Team Modal */}
       {assignModal && (
