@@ -29,6 +29,7 @@ logger = logging.getLogger("syntra.meet_sync")
 
 MEET_SCOPE = "https://www.googleapis.com/auth/meetings.space.readonly"
 MEET_CODE_RE = re.compile(r"([a-z]{3}-[a-z]{4}-[a-z]{3})", re.IGNORECASE)
+CONFERENCE_MATCH_WINDOW_SECONDS = 6 * 3600  # ±6h window for recurring / reused Meet codes
 
 
 def extract_meeting_code(meeting_link_or_code: str | None) -> str | None:
@@ -56,6 +57,50 @@ def _normalize_identity_type(user_type: str) -> str:
     if user_type == "phone":
         return "PHONE_USER"
     return "UNKNOWN"
+
+
+def compute_session_interval_union_seconds(
+    sessions: list[dict[str, Any]],
+    *,
+    conference_end_time: str | None = None,
+) -> tuple[int | None, bool]:
+    """Compute non-overlapping union of [join_time, leave_time] intervals in seconds.
+
+    Prevents double-counting when a participant joins from two devices simultaneously.
+    Returns (union_seconds_or_none, has_active_session).
+    """
+    conf_end_dt = _parse_dt(conference_end_time)
+    intervals: list[tuple[datetime, datetime]] = []
+    has_active = False
+
+    for sess in sessions:
+        start_dt = _parse_dt(sess.get("join_time") or sess.get("startTime"))
+        end_dt = _parse_dt(sess.get("leave_time") or sess.get("endTime"))
+        if start_dt is None:
+            continue
+        if end_dt is None:
+            has_active = True
+            if conf_end_dt is not None and conf_end_dt >= start_dt:
+                end_dt = conf_end_dt
+            else:
+                continue
+        if end_dt >= start_dt:
+            intervals.append((start_dt, end_dt))
+
+    if not intervals:
+        return None, has_active
+
+    intervals.sort(key=lambda iv: (iv[0], iv[1]))
+    merged: list[tuple[datetime, datetime]] = [intervals[0]]
+    for start_dt, end_dt in intervals[1:]:
+        prev_start, prev_end = merged[-1]
+        if start_dt <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end_dt))
+        else:
+            merged.append((start_dt, end_dt))
+
+    total_sec = sum(int((e - s).total_seconds()) for s, e in merged)
+    return total_sec, has_active
 
 
 def _meet_request(
@@ -175,14 +220,27 @@ def resolve_conference_record(
         records.sort(key=lambda r: r.get("startTime") or "", reverse=True)
         return records[0]
 
-    # Pick the conference record closest in startTime to the Syntra session
-    best = min(
-        records,
-        key=lambda r: abs(
-            ((_parse_dt(r.get("startTime")) or ref_dt) - ref_dt).total_seconds()
-        ),
-    )
-    return best
+    # Pick the conference record closest in startTime within a bounded ±6h window
+    # so recurring meetings or reused Meet codes never bind to an unrelated conference.
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    for rec in records:
+        rec_dt = _parse_dt(rec.get("startTime"))
+        if not rec_dt:
+            continue
+        diff = abs((rec_dt - ref_dt).total_seconds())
+        if diff <= CONFERENCE_MATCH_WINDOW_SECONDS:
+            candidates.append((diff, rec))
+
+    if not candidates:
+        logger.warning(
+            "No conferenceRecord within ±%ds for meeting_id=%s code=%s",
+            CONFERENCE_MATCH_WINDOW_SECONDS,
+            meeting_id,
+            meeting_code,
+        )
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates[0][1]
 
 
 def sync_meet_participants_for_meeting(
@@ -229,7 +287,7 @@ def sync_meet_participants_for_meeting(
             )
         return status_out
 
-    # Resolve credentials from initiator, owner, or org admin fallback
+    # Resolve credentials from caller, initiator, owner, or org Admin/Manager fallback
     candidate_emails: list[str] = [user["google_email"]]
     for uid_field in ("initiated_by", "owner_user_id"):
         uid = (session_doc or {}).get(uid_field)
@@ -237,6 +295,9 @@ def sync_meet_participants_for_meeting(
             u_doc = db.users.find_one({"user_id": uid, "organization_id": organization_id})
             if u_doc and u_doc["google_email"] not in candidate_emails:
                 candidate_emails.append(u_doc["google_email"])
+    for org_u in db.users.find({"organization_id": organization_id, "role": {"$in": ["admin", "manager"]}, "status": "active"}):
+        if org_u["google_email"] not in candidate_emails:
+            candidate_emails.append(org_u["google_email"])
 
     creds = None
     last_auth_err: str | None = None
@@ -339,13 +400,10 @@ def sync_meet_participants_for_meeting(
                 conference_record_name=record.get("name"),
             )
             sessions_out: list[dict[str, Any]] = []
-            known_durations: list[int] = []
             for rs in raw_sessions:
                 jt = rs.get("startTime")
                 lt = rs.get("endTime")
                 dur = app_main._duration_seconds(jt, lt)
-                if dur is not None:
-                    known_durations.append(dur)
                 sname = rs.get("name", "")
                 sessions_out.append({
                     "session_id": sname.rsplit("/", 1)[-1] if sname else None,
@@ -357,7 +415,10 @@ def sync_meet_participants_for_meeting(
                     "duration_formatted": app_main._format_duration(dur),
                 })
 
-            total_sec = sum(known_durations) if known_durations else None
+            total_sec, has_active_session = compute_session_interval_union_seconds(
+                sessions_out,
+                conference_end_time=(record or {}).get("endTime"),
+            )
             matched_uid = None
             for ou in org_users:
                 if participant_matches_user(p, ou):
@@ -368,6 +429,7 @@ def sync_meet_participants_for_meeting(
                 **p,
                 "identity_type": _normalize_identity_type(p.get("user_type") or "unknown"),
                 "matched_user_id": matched_uid,
+                "has_active_session": has_active_session,
                 "total_attendance_duration": {
                     "duration_seconds": total_sec,
                     "duration_formatted": app_main._format_duration(total_sec),
@@ -428,6 +490,14 @@ def sync_meet_participants_for_meeting(
             meeting_start=(record or {}).get("startTime") or eff_started,
             meeting_end=(record or {}).get("endTime"),
         )
+        # Copy Google Meet native transcript entries before 30-day retention expiry
+        sync_meet_native_transcripts(
+            db,
+            auth_session=auth_session,
+            conference_record_id=eff_conf_id,
+            meeting_id=meeting_id,
+            organization_id=organization_id,
+        )
 
     if session_doc:
         db.transcription_sessions.update_one(
@@ -452,3 +522,82 @@ def sync_meet_participants_for_meeting(
         "participants_count": len(formatted_participants),
         "participants": formatted_participants,
     }
+
+
+def sync_meet_native_transcripts(
+    db: Database,
+    *,
+    auth_session: AuthorizedSession,
+    conference_record_id: str,
+    meeting_id: str,
+    organization_id: str,
+) -> int:
+    """Copy Google Meet native transcript entries into MongoDB before Google's 30-day deletion.
+
+    Note: Google Meet native transcripts do not support Hindi; used only as optional backup.
+    """
+    safe_rec = quote(conference_record_id, safe="")
+    try:
+        transcripts = _list_paginated(
+            auth_session,
+            f"/conferenceRecords/{safe_rec}/transcripts",
+            items_key="transcripts",
+            meeting_id=meeting_id,
+            conference_record_name=conference_record_id,
+            params={"pageSize": 50},
+        )
+    except HTTPException as exc:
+        logger.info("Meet native transcripts unavailable for %s: %s", conference_record_id, exc.detail)
+        return 0
+
+    copied = 0
+    now_iso = utc_now_iso()
+    for tr in transcripts:
+        tr_name = tr.get("name") or ""
+        tr_id = tr_name.rsplit("/", 1)[-1] if tr_name else ""
+        if not tr_id:
+            continue
+        safe_tr = quote(tr_id, safe="")
+        try:
+            entries = _list_paginated(
+                auth_session,
+                f"/conferenceRecords/{safe_rec}/transcripts/{safe_tr}/entries",
+                items_key="transcriptEntries",
+                meeting_id=meeting_id,
+                conference_record_name=conference_record_id,
+                params={"pageSize": 100},
+            )
+        except HTTPException:
+            continue
+
+        for ent in entries:
+            ent_name = ent.get("name") or ""
+            ent_id = ent_name.rsplit("/", 1)[-1] if ent_name else ""
+            if not ent_id:
+                continue
+            doc = {
+                "organization_id": organization_id,
+                "meeting_id": meeting_id,
+                "conference_record_id": conference_record_id,
+                "transcript_id": tr_id,
+                "entry_id": ent_id,
+                "participant": ent.get("participant"),
+                "text": ent.get("text") or "",
+                "language_code": ent.get("languageCode") or "",
+                "start_time": ent.get("startTime"),
+                "end_time": ent.get("endTime"),
+                "source": "google_meet_native",
+                "copied_at": now_iso,
+            }
+            db.meet_native_transcript_entries.update_one(
+                {
+                    "organization_id": organization_id,
+                    "conference_record_id": conference_record_id,
+                    "entry_id": ent_id,
+                },
+                {"$set": doc},
+                upsert=True,
+            )
+            copied += 1
+
+    return copied

@@ -63,6 +63,14 @@ export default function AdminDashboardPage() {
   const [notice, setNotice] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [health, setHealth] = useState<{
+    status: "healthy" | "degraded";
+    failed_ingest_count: number;
+    failed_summary_count: number;
+    failed_ingest_jobs: Array<{ job_id?: string; meeting_id?: string; error?: string; updated_at?: string }>;
+    failed_summaries: Array<{ meeting_id?: string; error?: string; generated_at?: string; model?: string }>;
+  } | null>(null);
+  const [reconciling, setReconciling] = useState(false);
 
   // Forms
   const [newTeamName, setNewTeamName] = useState("");
@@ -104,12 +112,13 @@ export default function AdminDashboardPage() {
     status?: string;
     date?: string;
   }) {
-    const [dash, reqsRes, invsRes, tplRes, sumRes] = await Promise.all([
+    const [dash, reqsRes, invsRes, tplRes, sumRes, healthRes] = await Promise.all([
       api.getAdminDashboard(filters),
       api.listAccessRequests(),
       api.listTeamInvitations(),
       api.listInvitationTemplates().catch(() => ({ templates: [] as InvitationTemplate[] })),
       api.listTeamSummaries().catch(() => ({ teams: [] as TeamOverviewItem[] })),
+      api.getAdminHealth().catch(() => null),
     ]);
     setData(dash);
     setOrgName(dash.organization?.organization_name || "");
@@ -117,6 +126,7 @@ export default function AdminDashboardPage() {
     setInvitations(invsRes.invitations);
     if (tplRes.templates.length > 0) setTemplates(tplRes.templates);
     setTeamSummaries(sumRes.teams);
+    if (healthRes) setHealth(healthRes);
   }
 
   useEffect(() => {
@@ -511,6 +521,68 @@ export default function AdminDashboardPage() {
                 ]}
               />
             </div>
+          </div>
+
+          <div className="syntra-card p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Ingest &amp; AI Pipeline Health
+                </h2>
+                <span
+                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                    health?.status === "degraded"
+                      ? "bg-red-50 text-red-700"
+                      : "bg-emerald-50 text-emerald-700"
+                  }`}
+                >
+                  {health?.status === "degraded" ? "Degraded" : "Healthy"}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={reconciling}
+                onClick={async () => {
+                  setReconciling(true);
+                  try {
+                    const res = await api.reconcileIngest();
+                    setNotice({
+                      kind: "info",
+                      text: `Reconciled ${res.checked} meeting(s): ${res.synced} synced, ${res.failed} failed.`,
+                    });
+                    await loadDashboard();
+                  } catch (err) {
+                    setNotice({
+                      kind: "error",
+                      text: err instanceof Error ? err.message : "Reconciliation failed.",
+                    });
+                  } finally {
+                    setReconciling(false);
+                  }
+                }}
+                className="h-7 px-3 rounded-lg border border-slate-200 hover:bg-slate-50 text-[11px] font-medium text-slate-700 disabled:opacity-50"
+              >
+                {reconciling ? "Reconciling…" : "Run Reconciliation"}
+              </button>
+            </div>
+            {health && (health.failed_ingest_count > 0 || health.failed_summary_count > 0) ? (
+              <div className="space-y-2 text-xs">
+                {health.failed_ingest_jobs.map((j, idx) => (
+                  <div key={j.job_id || idx} className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-red-700">
+                    Ingest failed for <strong>{j.meeting_id || "unknown"}</strong>: {j.error || "Unknown error"}
+                  </div>
+                ))}
+                {health.failed_summaries.map((s, idx) => (
+                  <div key={`${s.meeting_id}-${idx}`} className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-amber-800">
+                    Summary failed for <strong>{s.meeting_id || "unknown"}</strong>: {s.error || "Unknown error"}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">
+                No failed background ingest or AI summary jobs recorded.
+              </p>
+            )}
           </div>
 
           <div className="syntra-card p-5">

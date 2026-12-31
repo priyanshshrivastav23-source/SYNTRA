@@ -11,6 +11,7 @@ import {
 } from "react";
 import { api, getTranscriptionWsUrl } from "@/lib/api";
 import { startMeetingAudioCapture, type AudioCaptureController } from "@/lib/audioCapture";
+import { collectBrowserDeviceSignals } from "@/lib/deviceSignals";
 import type {
   MeetingItem,
   TranscriptSegment,
@@ -291,9 +292,10 @@ export function LiveTranscriptionProvider({ children }: { children: ReactNode })
         });
         captureRef.current = capture;
 
-        // Record verified local browser join + mic_on events (when mic capture was enabled)
+        // Record verified local browser join + mic_on events with UA Client Hints
         const nowIso = new Date().toISOString();
-        const ua = typeof navigator !== "undefined" ? navigator.userAgent : undefined;
+        const devSignals = await collectBrowserDeviceSignals();
+        const ua = devSignals.user_agent || (typeof navigator !== "undefined" ? navigator.userAgent : undefined);
         api
           .recordParticipantActivityEvent(meetingId, {
             event_type: "participant_joined",
@@ -301,6 +303,7 @@ export function LiveTranscriptionProvider({ children }: { children: ReactNode })
             participant_session_id: started.session.session_id,
             source: "syntra_browser_observer",
             user_agent: ua,
+            client_hints: devSignals.client_hints,
           })
           .catch(() => undefined);
         if (opts.captureMic) {
@@ -385,22 +388,20 @@ export function LiveTranscriptionProvider({ children }: { children: ReactNode })
     captureRef.current = null;
     if (state.meetingId && state.sessionId) {
       const stopIso = new Date().toISOString();
-      api
-        .recordParticipantActivityEvent(state.meetingId, {
+      await Promise.allSettled([
+        api.recordParticipantActivityEvent(state.meetingId, {
           event_type: "mic_off",
           timestamp: stopIso,
           participant_session_id: state.sessionId,
           source: "syntra_browser_observer",
-        })
-        .catch(() => undefined);
-      api
-        .recordParticipantActivityEvent(state.meetingId, {
+        }),
+        api.recordParticipantActivityEvent(state.meetingId, {
           event_type: "participant_left",
           timestamp: stopIso,
           participant_session_id: state.sessionId,
           source: "syntra_browser_observer",
-        })
-        .catch(() => undefined);
+        }),
+      ]);
     }
     setState((prev) => ({ ...prev, status: "finalizing" }));
 

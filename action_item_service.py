@@ -9,6 +9,8 @@ from typing import Any
 from google import genai
 from google.genai import types
 
+from reliability import call_with_backoff, validate_action_item_citations
+
 ACTION_MODEL = os.getenv("GEMINI_SUMMARY_MODEL", "gemini-3.5-flash-lite").strip()
 FALLBACK_ACTION_MODELS = [ACTION_MODEL, "gemini-3.5-flash", "gemini-flash-latest"]
 
@@ -57,16 +59,19 @@ def extract_action_items_from_transcript(
     last_exc: Exception | None = None
     for model_name in dict.fromkeys(FALLBACK_ACTION_MODELS):
         try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1,
-                ),
-            )
+            def _invoke() -> Any:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.1,
+                    ),
+                )
+
+            resp = call_with_backoff(_invoke, max_attempts=3)
             parsed = json.loads(resp.text or "{}")
-            return list(parsed.get("action_items") or [])
+            return validate_action_item_citations(list(parsed.get("action_items") or []), segments)
         except Exception as exc:
             last_exc = exc
             continue

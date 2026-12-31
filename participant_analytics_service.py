@@ -16,7 +16,10 @@ from typing import Any
 from pymongo.database import Database
 
 from participant_activity_service import list_participant_activity_events
-from participant_device_service import list_participant_device_sessions
+from participant_device_service import (
+    list_participant_device_sessions,
+    list_video_device_observations,
+)
 from transcript_repository import list_transcript_segments
 
 
@@ -63,12 +66,14 @@ def calculate_on_off_metrics(
     raw = [
         (ev, _parse_iso(ev.get("timestamp")))
         for ev in events
-        if ev.get("event_type") in (on_type, off_type)
+        if ev.get("event_type") in (on_type, off_type, "capture_lost")
     ]
     raw = [(ev, dt) for ev, dt in raw if dt is not None]
     raw.sort(key=lambda pair: pair[1])
 
-    if not raw:
+    has_toggle = any(ev.get("event_type") in (on_type, off_type) for ev, _ in raw)
+    has_capture_lost = any(ev.get("event_type") == "capture_lost" for ev, _ in raw)
+    if not has_toggle:
         return {
             "on_duration_seconds": None,
             "on_duration_formatted": None,
@@ -76,8 +81,8 @@ def calculate_on_off_metrics(
             "off_duration_formatted": None,
             "on_count": 0,
             "off_count": 0,
-            "current_state": "unknown",
-            "data_completeness": "Not Captured",
+            "current_state": "capture_lost" if has_capture_lost else "unknown",
+            "data_completeness": "Capture Lost" if has_capture_lost else "Not Captured",
         }
 
     # Collapse redundant consecutive same-type transitions
@@ -93,6 +98,7 @@ def calculate_on_off_metrics(
     off_seconds = 0
     state: str | None = None
     last_dt: datetime | None = window_start
+    capture_lost_active = False
 
     for ev, dt in relevant:
         ev_type = ev.get("event_type")
@@ -101,19 +107,29 @@ def calculate_on_off_metrics(
         elif state == "off" and last_dt is not None and dt > last_dt:
             off_seconds += int((dt - last_dt).total_seconds())
 
-        state = "on" if ev_type == on_type else "off"
+        if ev_type == "capture_lost":
+            state = "capture_lost"
+            capture_lost_active = True
+        else:
+            state = "on" if ev_type == on_type else "off"
+            capture_lost_active = False
         last_dt = dt
 
     has_unclosed_trailing = False
-    if last_dt is not None and window_end is not None and window_end > last_dt:
+    if last_dt is not None and window_end is not None and window_end > last_dt and state in ("on", "off"):
         if state == "on":
             on_seconds += int((window_end - last_dt).total_seconds())
         elif state == "off":
             off_seconds += int((window_end - last_dt).total_seconds())
-    elif last_dt is not None and window_end is None:
+    elif last_dt is not None and window_end is None and state in ("on", "off"):
         has_unclosed_trailing = True
 
-    completeness = "Estimated" if has_unclosed_trailing else "Available"
+    if capture_lost_active:
+        completeness = "Capture Lost"
+    elif has_unclosed_trailing:
+        completeness = "Estimated"
+    else:
+        completeness = "Available"
     return {
         "on_duration_seconds": on_seconds,
         "on_duration_formatted": _format_duration_human(on_seconds),
@@ -138,7 +154,7 @@ def calculate_speaking_metrics_from_transcript(
     for seg in segments:
         if not seg.get("is_final", True):
             continue
-        spk = (seg.get("speaker_id") or "Speaker 1").strip()
+        spk = (seg.get("speaker_display_name") or seg.get("speaker_id") or "Speaker 1").strip()
         by_speaker.setdefault(spk, []).append(seg)
 
     results: list[dict[str, Any]] = []
@@ -200,6 +216,15 @@ def build_meeting_participant_analytics(
     device_sessions = list_participant_device_sessions(
         db, meeting_id=meeting_id, organization_id=organization_id
     )
+    video_observations = list_video_device_observations(
+        db, meeting_id=meeting_id, organization_id=organization_id
+    )
+    obs_by_pid = {o["participant_id"]: o for o in video_observations if o.get("participant_id")}
+    obs_by_name = {
+        str(o.get("participant_name") or "").strip().lower(): o
+        for o in video_observations
+        if o.get("participant_name") and o.get("participant_name") != "Unassigned"
+    }
     segments = list_transcript_segments(
         db, meeting_id=meeting_id, organization_id=organization_id
     )
@@ -290,6 +315,13 @@ def build_meeting_participant_analytics(
             window_start=win_start,
             window_end=win_end,
         )
+        screen_share_metrics = calculate_on_off_metrics(
+            p_events,
+            on_type="screen_share_on",
+            off_type="screen_share_off",
+            window_start=win_start,
+            window_end=win_end,
+        )
 
         verified_cats = [
             s.get("device_category")
@@ -318,6 +350,10 @@ def build_meeting_participant_analytics(
             "data_source": "google_meet_rest_v2" if is_meet_verified else "syntra_browser_observer",
             "is_meet_participant": is_meet_verified,
             "device_category": primary_device,
+            "experimental_device_estimation": (
+                obs_by_pid.get(pid)
+                or obs_by_name.get(str(p_name or "").strip().lower())
+            ),
             "device_sessions": p_sessions,
             "first_join_time": join_ts,
             "last_leave_time": leave_ts,
@@ -325,6 +361,7 @@ def build_meeting_participant_analytics(
             "attendance_duration_formatted": att_fmt,
             "mic": mic_metrics,
             "camera": cam_metrics,
+            "screen_share": screen_share_metrics,
             "captured_event_count": len(p_events),
             "data_completeness": (
                 "Available"
@@ -351,12 +388,38 @@ def build_meeting_participant_analytics(
 
     timeline_events.sort(key=lambda e: e.get("timestamp") or "")
 
+    coverage_pool = meet_participants_out if meet_participants_out else local_only_activity
+    total_cov = len(coverage_pool)
+    mic_cam_captured = sum(
+        1
+        for row in coverage_pool
+        if (row["mic"].get("on_count", 0) + row["mic"].get("off_count", 0) + row["camera"].get("on_count", 0) + row["camera"].get("off_count", 0)) > 0
+    )
+    device_verified = sum(
+        1 for row in coverage_pool if (row.get("device_category") or "Unknown") != "Unknown"
+    )
+    capture_lost_count = sum(
+        1
+        for row in (meet_participants_out + local_only_activity)
+        if row["mic"].get("current_state") == "capture_lost" or row["camera"].get("current_state") == "capture_lost"
+    )
+    coverage = {
+        "total_participants": total_cov,
+        "mic_cam_captured_count": mic_cam_captured,
+        "mic_cam_coverage_pct": round((mic_cam_captured / total_cov) * 100.0, 1) if total_cov > 0 else 0.0,
+        "device_verified_count": device_verified,
+        "device_coverage_pct": round((device_verified / total_cov) * 100.0, 1) if total_cov > 0 else 0.0,
+        "capture_lost_count": capture_lost_count,
+    }
+
     return {
         "meeting_id": meeting_id,
         "participants": meet_participants_out,
         "local_observations": local_only_activity,
+        "experimental_device_observations": video_observations,
         "speaking_analytics": speaking_by_speaker,
         "activity_timeline": timeline_events,
+        "coverage": coverage,
         "capability_notice": {
             "join_leave_source": "Google Meet REST API v2 participantSessions (Available when Meet conference is synced)",
             "device_detection": "Google Meet phoneUser -> Telephone Dial-in; local Syntra browser -> User-Agent; remote Meet participants -> Unknown",

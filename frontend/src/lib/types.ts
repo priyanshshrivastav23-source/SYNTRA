@@ -407,8 +407,14 @@ export interface ParticipantActivityEvent {
     | "mic_off"
     | "camera_on"
     | "camera_off"
+    | "screen_share_on"
+    | "screen_share_off"
+    | "speech_on"
+    | "speech_off"
     | "participant_joined"
-    | "participant_left";
+    | "participant_left"
+    | "heartbeat"
+    | "capture_lost";
   event_value?: string;
   timestamp: string;
   source: string;
@@ -449,6 +455,23 @@ export interface ParticipantActivitySummary {
   data_source?: string;
   is_meet_participant?: boolean;
   device_category: string;
+  experimental_device_estimation?: {
+    participant_id: string;
+    participant_name: string;
+    device_type: "Laptop/Desktop" | "Mobile" | "Unknown";
+    display_label: string;
+    detection_method: string;
+    tile_width: number;
+    tile_height: number;
+    tile_aspect_ratio: number;
+    video_content_width: number;
+    video_content_height: number;
+    video_content_aspect_ratio: number;
+    confidence: number;
+    observed_at?: string;
+    evidence_frames: number;
+    is_estimated: boolean;
+  } | null;
   device_sessions: ParticipantDeviceSession[];
   first_join_time: string | null;
   last_leave_time: string | null;
@@ -456,6 +479,7 @@ export interface ParticipantActivitySummary {
   attendance_duration_formatted: string | null;
   mic: ParticipantOnOffMetrics;
   camera: ParticipantOnOffMetrics;
+  screen_share?: ParticipantOnOffMetrics;
   captured_event_count?: number;
   data_completeness: string;
   activity_history: ParticipantActivityEvent[];
@@ -488,6 +512,14 @@ export interface ParticipantAnalyticsResponse {
   local_observations?: ParticipantActivitySummary[];
   speaking_analytics: SpeakerAnalyticsEntry[];
   activity_timeline: ParticipantActivityEvent[];
+  coverage?: {
+    total_participants: number;
+    mic_cam_captured_count: number;
+    mic_cam_coverage_pct: number;
+    device_verified_count: number;
+    device_coverage_pct: number;
+    capture_lost_count: number;
+  };
   capability_notice: {
     join_leave_source: string;
     device_detection: string;

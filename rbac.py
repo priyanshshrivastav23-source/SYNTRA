@@ -450,3 +450,264 @@ def participant_matches_user(participant: dict[str, Any], user: dict[str, Any]) 
         return True
 
     return False
+
+
+def _candidate_meeting_keys(meeting_id: str, session_doc: dict[str, Any] | None = None) -> list[str]:
+    keys: list[str] = []
+    for val in (
+        meeting_id,
+        (session_doc or {}).get("meeting_id"),
+        (session_doc or {}).get("conference_record_id"),
+    ):
+        s = (val or "").strip() if isinstance(val, str) else ""
+        if s and s not in keys:
+            keys.append(s)
+    return keys
+
+
+def user_attended_meeting(
+    db: Database,
+    user: dict[str, Any],
+    meeting_id: str,
+    session_doc: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if the user initiated, owns, or is a verified participant of the meeting."""
+    org_id = user["organization_id"]
+    uid = user["user_id"]
+
+    if session_doc is not None:
+        if session_doc.get("organization_id") and session_doc.get("organization_id") != org_id:
+            return False
+        if session_doc.get("initiated_by") == uid or session_doc.get("owner_user_id") == uid:
+            return True
+
+    keys = _candidate_meeting_keys(meeting_id, session_doc)
+    if not keys:
+        return False
+
+    # Check if any session in this org for these keys was initiated/owned by this user
+    if session_doc is None:
+        for k in keys:
+            for field in ("meeting_id", "conference_record_id"):
+                for s in db.transcription_sessions.find({"organization_id": org_id, field: k}):
+                    if s.get("initiated_by") == uid or s.get("owner_user_id") == uid:
+                        return True
+
+    # Check persisted meeting_participants records
+    participants_col = getattr(db, "meeting_participants", None)
+    if participants_col is None:
+        return False
+
+    for k in keys:
+        direct_match = participants_col.find_one({
+            "organization_id": org_id,
+            "meeting_id": k,
+            "matched_user_id": uid,
+        })
+        if direct_match:
+            return True
+
+        for part in participants_col.find(
+            {"organization_id": org_id, "meeting_id": k},
+            {"_id": 0, "user_type": 1, "identifier": 1, "name": 1, "display_name": 1},
+        ):
+            normalized_part = {
+                "user_type": part.get("user_type"),
+                "identifier": part.get("identifier"),
+                "name": part.get("display_name") or part.get("name"),
+            }
+            if participant_matches_user(normalized_part, user):
+                return True
+
+    return False
+
+
+def authorize_meeting_access(
+    db: Database,
+    user: dict[str, Any],
+    meeting_id: str,
+    *,
+    team_id: str | None = None,
+    session_doc: dict[str, Any] | None = None,
+    allow_unassigned_own_calendar: bool = True,
+) -> dict[str, Any] | None:
+    """Enforce unified organization, team, and attendance RBAC for a meeting.
+
+    Policy:
+    - Cross-organization access is always denied (403).
+    - Admin: sees every team, manager, and employee meeting in their organization.
+    - Manager: sees meetings of their assigned teams and assigned team members only
+      (plus their own unassigned calendar meetings when allow_unassigned_own_calendar=True).
+    - Employee: sees meetings only if they personally attended, initiated, or own them.
+    """
+    org_id = user["organization_id"]
+    uid = user["user_id"]
+    role = user.get("role", "employee")
+    mid = (meeting_id or "").strip()
+
+    if session_doc is None and mid:
+        session_doc = db.transcription_sessions.find_one(
+            {"organization_id": org_id, "meeting_id": mid},
+            {"_id": 0},
+            sort=[("started_at", -1)],
+        )
+        if session_doc is None:
+            session_doc = db.transcription_sessions.find_one(
+                {"organization_id": org_id, "conference_record_id": mid},
+                {"_id": 0},
+                sort=[("started_at", -1)],
+            )
+
+    # Reject explicit cross-organization meeting IDs immediately
+    if session_doc is not None and session_doc.get("organization_id") not in (None, org_id):
+        raise HTTPException(status_code=403, detail="Forbidden. Cross-organization meeting access is denied.")
+
+    keys = _candidate_meeting_keys(mid, session_doc)
+    if session_doc is None and keys:
+        for k in keys:
+            for field in ("meeting_id", "conference_record_id"):
+                for doc in db.transcription_sessions.find({field: k}, {"organization_id": 1}):
+                    if doc.get("organization_id") and doc.get("organization_id") != org_id:
+                        raise HTTPException(status_code=403, detail="Forbidden. This meeting belongs to another organization.")
+        assignments_col = getattr(db, "meeting_assignments", None)
+        if assignments_col is not None:
+            for k in keys:
+                for doc in assignments_col.find({"meeting_key": k}, {"organization_id": 1}):
+                    if doc.get("organization_id") and doc.get("organization_id") != org_id:
+                        raise HTTPException(status_code=403, detail="Forbidden. This meeting belongs to another organization.")
+
+    assignment = None
+    assignments_col = getattr(db, "meeting_assignments", None)
+    if keys and assignments_col is not None:
+        for k in keys:
+            assignment = assignments_col.find_one(
+                {"organization_id": org_id, "meeting_key": k},
+                {"_id": 0},
+            )
+            if assignment is not None:
+                break
+
+    effective_team_id = team_id or (session_doc.get("team_id") if session_doc else None) or (assignment.get("team_id") if assignment else None)
+
+    if role == "admin":
+        return session_doc
+
+    if role == "manager":
+        accessible_teams = get_accessible_teams(db, user)
+        accessible_team_ids = {t["team_id"] for t in accessible_teams}
+        if effective_team_id:
+            if effective_team_id not in accessible_team_ids:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Forbidden. You do not have access to this team's meeting.",
+                )
+            return session_doc
+
+        if session_doc is not None:
+            team_member_ids: set[str] = {uid}
+            for t in accessible_teams:
+                team_member_ids.update(t.get("manager_ids", []))
+                team_member_ids.update(t.get("employee_ids", []))
+            if (
+                session_doc.get("initiated_by") in team_member_ids
+                or session_doc.get("owner_user_id") in team_member_ids
+                or user_attended_meeting(db, user, mid, session_doc)
+            ):
+                return session_doc
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden. You can only access meetings of your assigned teams or team members.",
+            )
+
+        if not allow_unassigned_own_calendar:
+            raise HTTPException(status_code=403, detail="Forbidden. Meeting access denied.")
+        return None
+
+    # Employee policy: must belong to the team (if assigned) AND must have attended/initiated/owned the meeting
+    if effective_team_id:
+        team = db.teams.find_one({"team_id": effective_team_id, "organization_id": org_id})
+        if team and not user_can_access_team(user, team):
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden. You do not have access to this team's meeting.",
+            )
+
+    participants_col = getattr(db, "meeting_participants", None)
+    has_persisted_participants = bool(
+        keys
+        and participants_col is not None
+        and any(
+            participants_col.find_one({"organization_id": org_id, "meeting_id": k}, {"_id": 1})
+            for k in keys
+        )
+    )
+    if session_doc is not None or has_persisted_participants:
+        if not user_attended_meeting(db, user, mid, session_doc):
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden. Employees can only access meetings they attended.",
+            )
+        return session_doc
+
+    if not allow_unassigned_own_calendar:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden. Employees can only access meetings they attended.",
+        )
+    return None
+
+
+def filter_meetings_for_user(
+    db: Database,
+    user: dict[str, Any],
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Filter a list of MeetingItem dicts using the unified RBAC policy."""
+    role = user.get("role", "employee")
+    if role == "admin":
+        return list(items)
+
+    uid = user["user_id"]
+    accessible_teams = get_accessible_teams(db, user)
+    accessible_team_ids = {t["team_id"] for t in accessible_teams}
+
+    if role == "manager":
+        team_member_ids: set[str] = {uid}
+        for t in accessible_teams:
+            team_member_ids.update(t.get("manager_ids", []))
+            team_member_ids.update(t.get("employee_ids", []))
+        visible: list[dict[str, Any]] = []
+        for item in items:
+            tid = item.get("team_id")
+            owner_uid = item.get("owner_user_id") or (item.get("owner") or {}).get("user_id")
+            if tid in accessible_team_ids:
+                visible.append(item)
+            elif tid is None and (owner_uid is None or owner_uid in team_member_ids or item.get("attended_by_current_user")):
+                visible.append(item)
+        return visible
+
+    # Employee: only meetings they personally attended (for completed) or own calendar/Meet events
+    visible = []
+    for item in items:
+        tid = item.get("team_id")
+        if tid is not None and tid not in accessible_team_ids:
+            continue
+        mid = (item.get("conference_record_id") or item.get("meeting_id") or "").strip()
+        owner_uid = item.get("owner_user_id") or (item.get("owner") or {}).get("user_id")
+        is_completed = item.get("status") == "completed"
+        if is_completed:
+            # Completed Meet conferences fetched from the employee's own `/conferenceRecords` belong to them
+            if (
+                item.get("attended_by_current_user") is True
+                or (item.get("source") == "meet" and owner_uid == uid)
+                or (mid and user_attended_meeting(db, user, mid))
+            ):
+                visible.append(item)
+        else:
+            if (
+                item.get("attended_by_current_user") is True
+                or owner_uid == uid
+                or (mid and user_attended_meeting(db, user, mid))
+            ):
+                visible.append(item)
+    return visible

@@ -268,6 +268,16 @@ def ensure_indexes(db: Database) -> None:
         [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("speaker_id", ASCENDING)],
         unique=True,
     )
+    _ensure_index_with_options(
+        db.participant_identity_mappings,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("provider_participant_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.participant_device_observations,
+        [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("participant_key", ASCENDING)],
+        unique=True,
+    )
     # Participant Activity & Device Analytics indexes
     _ensure_index_with_options(
         db.participant_activity_events,
@@ -298,3 +308,15 @@ def ensure_indexes(db: Database) -> None:
         [("organization_id", ASCENDING), ("meeting_id", ASCENDING), ("participant_id", ASCENDING)],
         unique=True,
     )
+    _ensure_index_with_options(
+        db.meet_native_transcript_entries,
+        [("organization_id", ASCENDING), ("conference_record_id", ASCENDING), ("entry_id", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(
+        db.workspace_subscriptions,
+        [("subscription_name", ASCENDING)],
+        unique=True,
+    )
+    _ensure_index_with_options(db.ingest_jobs, [("job_id", ASCENDING)], unique=True)
+    _ensure_index_with_options(db.ingest_jobs, [("status", ASCENDING), ("next_retry_at", ASCENDING)])

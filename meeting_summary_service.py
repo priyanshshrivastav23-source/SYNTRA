@@ -9,6 +9,8 @@ from typing import Any
 from google import genai
 from google.genai import types
 
+from reliability import call_with_backoff, validate_summary_citations
+
 SUMMARY_MODEL = os.getenv("GEMINI_SUMMARY_MODEL", "gemini-3.5-flash-lite").strip()
 FALLBACK_SUMMARY_MODELS = [SUMMARY_MODEL, "gemini-3.5-flash", "gemini-flash-latest"]
 MAX_CHARS_SINGLE_PASS = 22_000
@@ -37,14 +39,17 @@ def _call_gemini_json(client: genai.Client, prompt: str) -> tuple[dict[str, Any]
     last_exc: Exception | None = None
     for model_name in dict.fromkeys(FALLBACK_SUMMARY_MODELS):
         try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                ),
-            )
+            def _invoke() -> Any:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.2,
+                    ),
+                )
+
+            resp = call_with_backoff(_invoke, max_attempts=3)
             return json.loads(resp.text or "{}"), model_name
         except Exception as exc:
             last_exc = exc
@@ -134,7 +139,7 @@ def generate_meeting_summary_from_transcript(
 
     parsed, used_model = _call_gemini_json(client, prompt)
     exec_sum = parsed.get("executive_summary") or parsed.get("discussion_summary") or ""
-    return {
+    return validate_summary_citations({
         "overview": {
             "title": meeting_title,
             "date": meeting_date,
@@ -147,6 +152,7 @@ def generate_meeting_summary_from_transcript(
         "key_topics": list(parsed.get("key_topics") or []),
         "decisions": list(parsed.get("decisions") or []),
         "important_points": list(parsed.get("important_points") or []),
+        "cited_segment_ids": list(parsed.get("cited_segment_ids") or []),
         "ai_provider": "google-gemini",
         "model": used_model,
-    }
+    }, segments)

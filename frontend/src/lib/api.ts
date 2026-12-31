@@ -419,10 +419,21 @@ export const api = {
     return apiFetch<{
       meeting_id: string;
       session: import("./types").TranscriptionSession | null;
+      source?: string;
       total_segments: number;
-      segments: import("./types").TranscriptSegment[];
+      segments: (import("./types").TranscriptSegment & { speaker_display_name?: string })[];
+      speakers?: Array<{ speaker_id: string; display_name?: string }>;
     }>(`/meetings/${encodeURIComponent(meetingId)}/transcript${qs}`);
   },
+
+  renameMeetingSpeaker: (meetingId: string, speakerId: string, displayName: string) =>
+    apiFetch<{ speaker: { speaker_id: string; display_name: string } }>(
+      `/meetings/${encodeURIComponent(meetingId)}/speakers/${encodeURIComponent(speakerId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ display_name: displayName }),
+      }
+    ),
 
   getMeetingSummary: (meetingId: string) =>
     apiFetch<{
@@ -468,20 +479,38 @@ export const api = {
         | "mic_off"
         | "camera_on"
         | "camera_off"
+        | "screen_share_on"
+        | "screen_share_off"
+        | "speech_on"
+        | "speech_off"
         | "participant_joined"
-        | "participant_left";
+        | "participant_left"
+        | "heartbeat"
+        | "capture_lost";
       timestamp?: string;
       participant_session_id?: string;
+      participant_name?: string;
+      provider_participant_id?: string;
+      previous_state?: string;
+      new_state?: string;
       source?: string;
       user_agent?: string;
+      client_hints?: Record<string, unknown>;
+      video_track_settings?: Record<string, unknown>;
     }
   ) =>
-    apiFetch<{ status: string; device_category: string }>(
+    apiFetch<{ status: string; device_category: string; device_confidence?: string }>(
       `/meetings/${encodeURIComponent(meetingId)}/analytics/events`,
       {
         method: "POST",
         body: JSON.stringify(payload),
       }
+    ),
+
+  autoMapSpeakers: (meetingId: string) =>
+    apiFetch<{ meeting_id: string; mapped_count: number; mappings: Record<string, { speaker_id: string; display_name: string; confidence: string }> }>(
+      `/meetings/${encodeURIComponent(meetingId)}/speakers/auto-map`,
+      { method: "POST" }
     ),
 
   getParticipantAnalytics: (meetingId: string) =>
@@ -494,6 +523,21 @@ export const api = {
       `/meetings/${encodeURIComponent(meetingId)}/analytics/sync-participants`,
       { method: "POST" }
     ),
+
+  getAdminHealth: () =>
+    apiFetch<{
+      organization_id: string;
+      status: "healthy" | "degraded";
+      failed_ingest_count: number;
+      failed_summary_count: number;
+      failed_ingest_jobs: Array<{ job_id?: string; meeting_id?: string; error?: string; updated_at?: string }>;
+      failed_summaries: Array<{ meeting_id?: string; error?: string; generated_at?: string; model?: string }>;
+    }>("/admin/health"),
+
+  reconcileIngest: () =>
+    apiFetch<{ checked: number; synced: number; failed: number }>("/admin/ingest/reconcile", {
+      method: "POST",
+    }),
 };
 
 export function getTranscriptionWsUrl(wsPath: string): string {

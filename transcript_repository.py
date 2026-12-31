@@ -241,6 +241,94 @@ def upsert_meeting_speaker(
     )
 
 
+def rename_meeting_speaker(
+    db: Database,
+    *,
+    meeting_id: str,
+    organization_id: str,
+    speaker_id: str,
+    display_name: str,
+) -> dict[str, Any] | None:
+    clean_name = display_name.strip()
+    if not clean_name:
+        return None
+    db.meeting_speakers.update_one(
+        {
+            "organization_id": organization_id,
+            "meeting_id": meeting_id,
+            "speaker_id": speaker_id,
+        },
+        {
+            "$set": {
+                "display_name": clean_name,
+                "renamed_at": utc_now_iso(),
+            },
+            "$setOnInsert": {
+                "meeting_id": meeting_id,
+                "organization_id": organization_id,
+                "speaker_id": speaker_id,
+                "sample_count": 0,
+            },
+        },
+        upsert=True,
+    )
+    db.transcript_segments.update_many(
+        {
+            "organization_id": organization_id,
+            "meeting_id": meeting_id,
+            "speaker_id": speaker_id,
+        },
+        {"$set": {"speaker_display_name": clean_name}},
+    )
+    return db.meeting_speakers.find_one(
+        {
+            "organization_id": organization_id,
+            "meeting_id": meeting_id,
+            "speaker_id": speaker_id,
+        },
+        {"_id": 0, "centroid": 0},
+    )
+
+
+def list_native_meet_transcript_segments(
+    db: Database,
+    *,
+    meeting_id: str,
+    organization_id: str,
+    query: str | None = None,
+) -> list[dict[str, Any]]:
+    """Fallback reader for persisted Google Meet native transcript entries (<30d copy)."""
+    col = getattr(db, "meet_native_transcript_entries", None)
+    if col is None:
+        return []
+    filt: dict[str, Any] = {"organization_id": organization_id, "meeting_id": meeting_id}
+    if query and query.strip():
+        filt["text"] = {"$regex": re.escape(query.strip()), "$options": "i"}
+    entries = list(col.find(filt, {"_id": 0}).sort("start_time", 1))
+    segments: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries):
+        text = (entry.get("text") or "").strip()
+        if not text:
+            continue
+        participant_ref = (entry.get("participant") or "").strip()
+        speaker_label = participant_ref.rsplit("/", 1)[-1] if participant_ref else f"Participant {idx + 1}"
+        segments.append({
+            "segment_id": entry.get("entry_id") or f"meet_entry_{idx}",
+            "meeting_id": meeting_id,
+            "organization_id": organization_id,
+            "speaker_id": speaker_label,
+            "start_ms": idx * 1000,
+            "end_ms": (idx + 1) * 1000,
+            "start_time": (entry.get("start_time") or "")[11:19] or format_offset_hhmmss(idx * 1000),
+            "end_time": (entry.get("end_time") or "")[11:19] or format_offset_hhmmss((idx + 1) * 1000),
+            "text": text,
+            "language": entry.get("language_code") or "auto",
+            "is_final": True,
+            "source": "google_meet_native",
+        })
+    return segments
+
+
 def list_meeting_speakers(
     db: Database,
     *,
@@ -328,10 +416,20 @@ def list_saved_transcription_reports(
 ) -> list[dict[str, Any]]:
     """Return completed transcription sessions formatted as MeetingItem-compatible report entries."""
     import main as app_main
+    from rbac import get_accessible_teams, user_attended_meeting
 
     org_id = user["organization_id"]
     role = user.get("role", "employee")
     user_id = user["user_id"]
+
+    team_member_ids: set[str] = {user_id}
+    if role == "manager":
+        teams = get_accessible_teams(db, user)
+        if accessible_team_ids is None:
+            accessible_team_ids = {t["team_id"] for t in teams}
+        for t in teams:
+            team_member_ids.update(t.get("manager_ids", []))
+            team_member_ids.update(t.get("employee_ids", []))
 
     sessions = list(
         db.transcription_sessions.find(
@@ -348,13 +446,20 @@ def list_saved_transcription_reports(
             continue
 
         team_id = sess.get("team_id")
-        if role != "admin":
-            allowed = False
-            if team_id and accessible_team_ids is not None and team_id in accessible_team_ids:
-                allowed = True
-            elif sess.get("initiated_by") == user_id or sess.get("owner_user_id") == user_id:
-                allowed = True
+        attended = user_attended_meeting(db, user, mid, sess)
+        if role == "manager":
+            allowed = bool(
+                (team_id and accessible_team_ids is not None and team_id in accessible_team_ids)
+                or sess.get("initiated_by") in team_member_ids
+                or sess.get("owner_user_id") in team_member_ids
+                or attended
+            )
             if not allowed:
+                continue
+        elif role == "employee":
+            if team_id and accessible_team_ids is not None and team_id not in accessible_team_ids:
+                continue
+            if not attended:
                 continue
 
         seen_meeting_ids.add(mid)
@@ -376,7 +481,7 @@ def list_saved_transcription_reports(
             "duration_seconds": dur_ms // 1000,
             "duration_formatted": format_offset_hhmmss(dur_ms),
             "report_available": True,
-            "attended_by_current_user": sess.get("initiated_by") == user_id,
+            "attended_by_current_user": attended,
             "team_id": team_id,
             "team_name": team_name_map.get(team_id) if team_id else None,
             "assignment_status": "assigned" if team_id and team_id in team_name_map else "unassigned",

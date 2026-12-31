@@ -41,7 +41,10 @@ function MeetingDetailContent() {
   const [tab, setTab] = useState<DetailTab>("overview");
   const [report, setReport] = useState<MeetingReport | null>(null);
   const [session, setSession] = useState<TranscriptionSession | null>(null);
-  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [segments, setSegments] = useState<(TranscriptSegment & { speaker_display_name?: string })[]>([]);
+  const [speakerNames, setSpeakerNames] = useState<Record<string, string>>({});
+  const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
+  const [editingSpeakerInput, setEditingSpeakerInput] = useState("");
   const [summary, setSummary] = useState<MeetingSummaryData | null>(null);
   const [actionItems, setActionItems] = useState<ActionItem[]>([]);
   const [analytics, setAnalytics] = useState<ParticipantAnalyticsResponse | null>(null);
@@ -75,6 +78,11 @@ function MeetingDetailContent() {
     if (trRes.status === "fulfilled") {
       setSession(trRes.value.session);
       setSegments(trRes.value.segments);
+      const map: Record<string, string> = {};
+      for (const spk of trRes.value.speakers || []) {
+        map[spk.speaker_id] = spk.display_name || spk.speaker_id;
+      }
+      setSpeakerNames(map);
     }
     if (sumRes.status === "fulfilled") {
       setSummary(sumRes.value.summary);
@@ -341,24 +349,97 @@ function MeetingDetailContent() {
                     No transcript segments recorded for this meeting yet.
                   </p>
                 ) : (
-                  <div className="divide-y divide-slate-100 max-h-[540px] overflow-y-auto pr-1">
-                    {filteredSegments.map((seg) => (
-                      <div key={seg.segment_id} className="py-3 flex items-start gap-4 text-xs">
-                        <span className="font-mono text-slate-400 shrink-0 pt-0.5">
-                          {seg.start_time}
-                        </span>
-                        <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold shrink-0">
-                          {seg.speaker_id}
-                        </span>
-                        <p className="text-slate-900 leading-relaxed flex-1">{seg.text}</p>
-                        {seg.language && seg.language !== "auto" && (
-                          <span className="text-[10px] uppercase font-mono text-slate-400 shrink-0">
-                            {seg.language}
-                          </span>
+                  <>
+                    {Object.keys(speakerNames).length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-slate-100 text-xs">
+                        <span className="text-slate-400 font-medium">Speakers (click to rename):</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await api.autoMapSpeakers(meetingKey);
+                              await loadAll();
+                            } catch {
+                              // ignore if unavailable
+                            }
+                          }}
+                          className="px-2.5 py-0.5 rounded-full border border-blue-200 bg-blue-50 text-blue-700 font-medium hover:bg-blue-100 transition-colors"
+                          title="Match speakers using active-speaker timeline and Meet participants"
+                        >
+                          Auto-Map Names
+                        </button>
+                        {Object.entries(speakerNames).map(([spkId, dispName]) =>
+                          editingSpeakerId === spkId ? (
+                            <form
+                              key={spkId}
+                              className="inline-flex items-center gap-1"
+                              onSubmit={async (e) => {
+                                e.preventDefault();
+                                const clean = editingSpeakerInput.trim();
+                                if (!clean) return;
+                                try {
+                                  await api.renameMeetingSpeaker(meetingKey, spkId, clean);
+                                  setSpeakerNames((prev) => ({ ...prev, [spkId]: clean }));
+                                  setSegments((prev) =>
+                                    prev.map((s) =>
+                                      s.speaker_id === spkId ? { ...s, speaker_display_name: clean } : s
+                                    )
+                                  );
+                                } finally {
+                                  setEditingSpeakerId(null);
+                                }
+                              }}
+                            >
+                              <input
+                                type="text"
+                                value={editingSpeakerInput}
+                                onChange={(e) => setEditingSpeakerInput(e.target.value)}
+                                className="px-2 py-0.5 rounded border border-blue-300 bg-white text-slate-800 outline-none w-36"
+                                autoFocus
+                              />
+                              <button
+                                type="submit"
+                                className="px-2 py-0.5 rounded bg-blue-600 text-white font-medium"
+                              >
+                                Save
+                              </button>
+                            </form>
+                          ) : (
+                            <button
+                              key={spkId}
+                              type="button"
+                              onClick={() => {
+                                setEditingSpeakerId(spkId);
+                                setEditingSpeakerInput(dispName);
+                              }}
+                              className="px-2.5 py-0.5 rounded-full bg-slate-100 hover:bg-blue-50 hover:text-blue-700 text-slate-700 font-medium transition-colors"
+                              title={`Rename ${spkId}`}
+                            >
+                              {dispName}
+                            </button>
+                          )
                         )}
                       </div>
-                    ))}
-                  </div>
+                    )}
+                    <div className="divide-y divide-slate-100 max-h-[540px] overflow-y-auto pr-1">
+                      {filteredSegments.map((seg) => (
+                        <div key={seg.segment_id} className="py-3 flex items-start gap-4 text-xs">
+                          <span className="font-mono text-slate-400 shrink-0 pt-0.5">
+                            {seg.start_time}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold shrink-0">
+                            {speakerNames[seg.speaker_id] || seg.speaker_display_name || seg.speaker_id}
+                          </span>
+                          <p className="text-slate-900 leading-relaxed flex-1">{seg.text}</p>
+                          {seg.language && seg.language !== "auto" && (
+                            <span className="text-[10px] uppercase font-mono text-slate-400 shrink-0">
+                              {seg.language}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </>
                 )}
               </div>
             )}
@@ -556,6 +637,36 @@ function MeetingDetailContent() {
                     </button>
                   </div>
 
+                  {analytics?.coverage && analytics.coverage.total_participants > 0 && (
+                    <div className="flex flex-wrap items-center gap-3 rounded-xl bg-slate-50 border border-slate-200 px-4 py-2.5 text-xs text-slate-700">
+                      <span>
+                        Mic/Cam Coverage:{" "}
+                        <strong>
+                          {analytics.coverage.mic_cam_coverage_pct}% (
+                          {analytics.coverage.mic_cam_captured_count}/
+                          {analytics.coverage.total_participants})
+                        </strong>
+                      </span>
+                      <span className="text-slate-300">·</span>
+                      <span>
+                        Verified Device Coverage:{" "}
+                        <strong>
+                          {analytics.coverage.device_coverage_pct}% (
+                          {analytics.coverage.device_verified_count}/
+                          {analytics.coverage.total_participants})
+                        </strong>
+                      </span>
+                      {analytics.coverage.capture_lost_count > 0 && (
+                        <>
+                          <span className="text-slate-300">·</span>
+                          <span className="px-2 py-0.5 rounded-full bg-red-100 text-red-700 font-semibold">
+                            Capture Lost ({analytics.coverage.capture_lost_count})
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
+
                   {analytics?.participant_sync_status &&
                     analytics.participant_sync_status !== "SUCCESS" && (
                       <div
@@ -611,7 +722,35 @@ function MeetingDetailContent() {
                                 {row.participant_name}
                               </td>
                               <td className="py-3 pr-4 text-slate-600">
-                                {row.device_category || "Unknown"}
+                                {(() => {
+                                  const est =
+                                    "experimental_device_estimation" in row
+                                      ? (row.experimental_device_estimation as
+                                          | {
+                                              display_label: string;
+                                              confidence: number;
+                                              detection_method: string;
+                                              observed_at?: string;
+                                            }
+                                          | null
+                                          | undefined)
+                                      : null;
+                                  if (row.device_category && row.device_category !== "Unknown") {
+                                    return <span>{row.device_category}</span>;
+                                  }
+                                  if (est) {
+                                    return (
+                                      <div className="space-y-0.5">
+                                        <span className="font-medium text-slate-700">{est.display_label}</span>
+                                        <span className="block text-[10px] text-slate-400">
+                                          {Math.round(est.confidence * 100)}% · {est.detection_method}
+                                          {est.observed_at ? ` · ${new Date(est.observed_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+                                        </span>
+                                      </div>
+                                    );
+                                  }
+                                  return <span>Unknown</span>;
+                                })()}
                               </td>
                               <td className="py-3 pr-4 text-slate-600">
                                 {row.first_join_time ? new Date(row.first_join_time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "Unavailable"}
@@ -648,11 +787,11 @@ function MeetingDetailContent() {
                               {pa.data_completeness}
                             </span>
                           </div>
-                          <div className="grid grid-cols-2 gap-2 text-slate-600">
+                          <div className="grid grid-cols-3 gap-2 text-slate-600">
                             <div>
                               <span className="text-slate-400 block text-[10px] uppercase">Microphone</span>
                               <strong className="text-slate-900">
-                                {pa.mic.on_duration_formatted || "Not Captured"}
+                                {pa.mic.on_duration_formatted || "Not Available"}
                               </strong>
                               {pa.mic.off_duration_formatted && (
                                 <span className="block text-[11px] text-slate-500">
@@ -663,13 +802,19 @@ function MeetingDetailContent() {
                             <div>
                               <span className="text-slate-400 block text-[10px] uppercase">Camera</span>
                               <strong className="text-slate-900">
-                                {pa.camera.on_duration_formatted || "Not Captured"}
+                                {pa.camera.on_duration_formatted || "Not Available"}
                               </strong>
                               {pa.camera.off_duration_formatted && (
                                 <span className="block text-[11px] text-slate-500">
                                   OFF: {pa.camera.off_duration_formatted}
                                 </span>
                               )}
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px] uppercase">Screen Share</span>
+                              <strong className="text-slate-900">
+                                {pa.screen_share?.on_duration_formatted || "Not Available"}
+                              </strong>
                             </div>
                           </div>
                           <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-400">
@@ -741,14 +886,16 @@ function MeetingDetailContent() {
                     </button>
                     {timelineOpen && (
                       <div className="px-6 pb-5 border-t border-slate-100 divide-y divide-slate-100 text-xs max-h-72 overflow-y-auto">
-                        {analytics.activity_timeline.map((ev, i) => (
+                        {analytics.activity_timeline
+                          .filter((ev) => ev.event_type !== "heartbeat")
+                          .map((ev, i) => (
                           <div key={`${ev.event_id}-${i}`} className="py-2.5 flex items-center justify-between gap-3">
                             <div className="flex items-center gap-3 min-w-0">
                               <span className="font-mono text-slate-400 shrink-0">
                                 {new Date(ev.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
                               </span>
                               <span className="font-medium text-slate-900 truncate">
-                                {ev.participant_name || "Participant"} — {ev.event_type.replace("_", " ")}
+                                {ev.participant_name || "Participant"} — {ev.event_type.replace(/_/g, " ")}
                               </span>
                             </div>
                             <span className="text-[11px] text-slate-400 shrink-0">
@@ -756,6 +903,8 @@ function MeetingDetailContent() {
                                 ? "Google Meet"
                                 : ev.source === "chrome_extension_dom"
                                 ? "Chrome Extension"
+                                : ev.source === "meeting_baas_bot"
+                                ? "Meeting BaaS"
                                 : ev.source === "recall_ai_bot"
                                 ? "Recall.ai"
                                 : "Local Browser"}

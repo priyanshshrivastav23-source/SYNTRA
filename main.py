@@ -9,7 +9,7 @@ from urllib.parse import quote, urlparse
 
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from google.auth.exceptions import RefreshError
@@ -25,6 +25,12 @@ from oauthlib.oauth2.rfc6749.errors import (
     OAuth2Error,
 )
 from starlette.middleware.sessions import SessionMiddleware
+
+from db import get_db
+from rbac import authorize_meeting_access, get_current_user
+from reliability import configure_structured_logging
+
+configure_structured_logging()
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -931,9 +937,8 @@ def _find_calendar_event_for_conference(
 
 # 5. Fetch calendar events
 @app.get("/calendar/events")
-def get_calendar_events(request: Request = None):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[CALENDAR_SCOPE], google_email=session_email)
+def get_calendar_events(user: dict = Depends(get_current_user)):
+    credentials = get_credentials(required_scopes=[CALENDAR_SCOPE], google_email=user["google_email"])
 
     try:
         now = datetime.now(timezone.utc)
@@ -1007,12 +1012,11 @@ def get_calendar_events(request: Request = None):
 # 6. List completed Google Meet conference records
 @app.get("/meet/conferences")
 def list_meet_conferences(
-    request: Request = None,
     page_size: int = Query(default=25, ge=1, le=100),
     page_token: str | None = Query(default=None),
+    user: dict = Depends(get_current_user),
 ):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=session_email)
+    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=user["google_email"])
     session = AuthorizedSession(credentials)
 
     params: dict[str, str | int] = {"pageSize": page_size}
@@ -1099,12 +1103,12 @@ def list_meet_conferences(
 @app.get("/meet/conferences/{conference_record_id}/participants")
 def list_meet_participants(
     conference_record_id: str,
-    request: Request = None,
     page_size: int = Query(default=100, ge=1, le=250),
     page_token: str | None = Query(default=None),
+    user: dict = Depends(get_current_user),
 ):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=session_email)
+    authorize_meeting_access(get_db(), user, conference_record_id.strip())
+    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=user["google_email"])
     session = AuthorizedSession(credentials)
 
     safe_record_id = quote(conference_record_id.strip(), safe="")
@@ -1133,12 +1137,12 @@ def list_meet_participants(
 def list_meet_participant_sessions(
     conference_record_id: str,
     participant_id: str,
-    request: Request = None,
     page_size: int = Query(default=100, ge=1, le=250),
     page_token: str | None = Query(default=None),
+    user: dict = Depends(get_current_user),
 ):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=session_email)
+    authorize_meeting_access(get_db(), user, conference_record_id.strip())
+    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=user["google_email"])
     session = AuthorizedSession(credentials)
 
     safe_record_id = quote(conference_record_id.strip(), safe="")
@@ -1153,13 +1157,10 @@ def list_meet_participant_sessions(
         params=params,
     )
     sessions_out = []
-    known_durations: list[int] = []
     for raw_session in payload.get("participantSessions") or []:
         join_time = raw_session.get("startTime")
         leave_time = raw_session.get("endTime")
         duration = _duration_seconds(join_time, leave_time)
-        if duration is not None:
-            known_durations.append(duration)
         session_name = raw_session.get("name", "")
         sessions_out.append({
             "session_id": session_name.rsplit("/", 1)[-1] if session_name else None,
@@ -1171,7 +1172,8 @@ def list_meet_participant_sessions(
             "duration_formatted": _format_duration(duration),
         })
 
-    total_seconds = sum(known_durations) if known_durations else None
+    from meet_sync_service import compute_session_interval_union_seconds
+    total_seconds, _ = compute_session_interval_union_seconds(sessions_out)
     return {
         "conference_record_id": conference_record_id.strip(),
         "participant_id": participant_id.strip(),
@@ -1188,9 +1190,12 @@ def list_meet_participant_sessions(
 
 # 8. Generate combined Calendar + Meet conference report
 @app.get("/meet/conferences/{conference_record_id}/report")
-def get_meet_conference_report(conference_record_id: str, request: Request = None):
-    session_email = request.session.get("google_email") if request is not None else None
-    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=session_email)
+def get_meet_conference_report(
+    conference_record_id: str,
+    user: dict = Depends(get_current_user),
+):
+    authorize_meeting_access(get_db(), user, conference_record_id.strip())
+    credentials = get_credentials(required_scopes=[MEET_SCOPE], google_email=user["google_email"])
     session = AuthorizedSession(credentials)
 
     record_id = conference_record_id.strip()
@@ -1232,13 +1237,10 @@ def get_meet_conference_report(conference_record_id: str, request: Request = Non
                 items_key="participantSessions",
                 page_size=250,
             )
-            known_durations: list[int] = []
             for raw_session in raw_sessions:
                 join_time = raw_session.get("startTime")
                 leave_time = raw_session.get("endTime")
                 duration = _duration_seconds(join_time, leave_time)
-                if duration is not None:
-                    known_durations.append(duration)
                 session_name = raw_session.get("name", "")
                 sessions_out.append({
                     "session_id": session_name.rsplit("/", 1)[-1] if session_name else None,
@@ -1249,8 +1251,11 @@ def get_meet_conference_report(conference_record_id: str, request: Request = Non
                     "duration_seconds": duration,
                     "duration_formatted": _format_duration(duration),
                 })
-            if known_durations:
-                total_seconds = sum(known_durations)
+            from meet_sync_service import compute_session_interval_union_seconds
+            total_seconds, _ = compute_session_interval_union_seconds(
+                sessions_out,
+                conference_end_time=actual_end,
+            )
 
         actual_participants.append({
             **participant,

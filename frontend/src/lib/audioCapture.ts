@@ -32,8 +32,10 @@ function floatTo16BitPCMBase64(float32: Float32Array): string {
 }
 
 /**
- * Captures microphone and/or permitted browser tab audio, mixes them cleanly
- * into a single 16kHz mono 16-bit PCM stream without duplicating audio.
+ * Captures microphone and/or permitted browser tab audio as two separate 16kHz
+ * mono 16-bit PCM channels (`mic` with echoCancellation, and `tab` for remote
+ * participants) using AudioWorklet so local speech and remote speech are never
+ * mixed before speaker attribution and diarization.
  */
 export async function startMeetingAudioCapture(
   options: AudioCaptureOptions
@@ -97,62 +99,93 @@ export async function startMeetingAudioCapture(
       await audioCtx.resume();
     }
 
-    const mixer = audioCtx.createGain();
-    mixer.gain.value = 1.0;
-
-    if (micStream) {
-      const micSource = audioCtx.createMediaStreamSource(micStream);
-      micSource.connect(mixer);
-    }
-    if (tabStream) {
-      const tabSource = audioCtx.createMediaStreamSource(tabStream);
-      tabSource.connect(mixer);
-    }
-
-    // 4096 samples at 16kHz (~256ms); buffer ~4 blocks (~1s) for smooth streaming.
-    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-    const silentSink = audioCtx.createGain();
-    silentSink.gain.value = 0;
-
-    mixer.connect(processor);
-    processor.connect(silentSink);
-    silentSink.connect(audioCtx.destination);
-
     const startedAt = Date.now();
     let paused = false;
     let stopped = false;
-    let pendingSamples: Float32Array[] = [];
-    let pendingLength = 0;
-    const targetChunkSamples = 16000; // 1.0s at 16kHz
+    const cleanups: Array<() => void> = [];
 
-    const sourceKind: "mic" | "tab" | "mixed" =
-      micStream && tabStream ? "mixed" : tabStream ? "tab" : "mic";
+    const attachWorkletOrFallback = async (
+      stream: MediaStream,
+      sourceKind: "mic" | "tab"
+    ) => {
+      const srcNode = audioCtx.createMediaStreamSource(stream);
+      const silentSink = audioCtx.createGain();
+      silentSink.gain.value = 0;
 
-    const flushBuffer = () => {
-      if (pendingLength === 0) return;
-      const merged = new Float32Array(pendingLength);
-      let offset = 0;
-      for (const part of pendingSamples) {
-        merged.set(part, offset);
-        offset += part.length;
+      if (audioCtx.audioWorklet) {
+        const workletNode = new AudioWorkletNode(audioCtx, "syntra-pcm-processor", {
+          processorOptions: { targetSamples: 16000 },
+        });
+        workletNode.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
+          if (paused || stopped || !(ev.data instanceof ArrayBuffer)) return;
+          const samples = new Float32Array(ev.data);
+          options.onChunk(floatTo16BitPCMBase64(samples), Date.now() - startedAt, sourceKind);
+        };
+        srcNode.connect(workletNode);
+        workletNode.connect(silentSink);
+        silentSink.connect(audioCtx.destination);
+        cleanups.push(() => {
+          try {
+            workletNode.port.onmessage = null;
+            workletNode.disconnect();
+            srcNode.disconnect();
+            silentSink.disconnect();
+          } catch {
+            // ignore cleanup errors
+          }
+        });
+        return;
       }
-      pendingSamples = [];
-      pendingLength = 0;
-      const b64 = floatTo16BitPCMBase64(merged);
-      options.onChunk(b64, Date.now() - startedAt, sourceKind);
-    };
 
-    processor.onaudioprocess = (event) => {
-      if (paused || stopped) return;
-      const input = event.inputBuffer.getChannelData(0);
-      const copy = new Float32Array(input.length);
-      copy.set(input);
-      pendingSamples.push(copy);
-      pendingLength += copy.length;
-      if (pendingLength >= targetChunkSamples) {
+      // Fallback for browsers without AudioWorklet
+      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      let pendingSamples: Float32Array[] = [];
+      let pendingLength = 0;
+      const flushBuffer = () => {
+        if (pendingLength === 0) return;
+        const merged = new Float32Array(pendingLength);
+        let offset = 0;
+        for (const part of pendingSamples) {
+          merged.set(part, offset);
+          offset += part.length;
+        }
+        pendingSamples = [];
+        pendingLength = 0;
+        options.onChunk(floatTo16BitPCMBase64(merged), Date.now() - startedAt, sourceKind);
+      };
+      processor.onaudioprocess = (event) => {
+        if (paused || stopped) return;
+        const input = event.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(input.length);
+        copy.set(input);
+        pendingSamples.push(copy);
+        pendingLength += copy.length;
+        if (pendingLength >= 16000) flushBuffer();
+      };
+      srcNode.connect(processor);
+      processor.connect(silentSink);
+      silentSink.connect(audioCtx.destination);
+      cleanups.push(() => {
         flushBuffer();
-      }
+        try {
+          processor.disconnect();
+          srcNode.disconnect();
+          silentSink.disconnect();
+        } catch {
+          // ignore cleanup errors
+        }
+      });
     };
+
+    if (audioCtx.audioWorklet) {
+      await audioCtx.audioWorklet.addModule("/pcm-worklet.js");
+    }
+    if (micStream) {
+      await attachWorkletOrFallback(micStream, "mic");
+    }
+    if (tabStream) {
+      await attachWorkletOrFallback(tabStream, "tab");
+    }
 
     if (tabStream) {
       const [audioTrack] = tabStream.getAudioTracks();
@@ -177,15 +210,8 @@ export async function startMeetingAudioCapture(
       stop: () => {
         if (stopped) return;
         stopped = true;
-        flushBuffer();
-        try {
-          processor.disconnect();
-          mixer.disconnect();
-          silentSink.disconnect();
-          audioCtx.close().catch(() => undefined);
-        } catch {
-          // ignore cleanup errors
-        }
+        for (const fn of cleanups) fn();
+        audioCtx.close().catch(() => undefined);
         micStream?.getTracks().forEach((t) => t.stop());
         tabStream?.getTracks().forEach((t) => t.stop());
       },
